@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	qcrypto "qcast/internal/crypto"
@@ -55,6 +56,14 @@ func selfSignedTLS() *tls.Config {
 	}
 }
 
+func hostOf(addr string) string {
+	h, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	return h
+}
+
 func main() {
 	benchMerkle := flag.Int("bench-merkle", 0, "")
 	nodeID := flag.Int("id", 0, "")
@@ -73,7 +82,7 @@ func main() {
 	waveGapMs := flag.Int("wave-gap-ms", 750, "")
 	slots := flag.Int("slots", 1, "")
 	slotMs := flag.Int("slot-ms", 4000, "")
-	durationSec := flag.Int("duration", 12, "")
+	durationSec := flag.Int("duration", 16, "")
 	uplinkMbps := flag.Int64("uplink-mbps", 25, "")
 	gate := flag.Bool("gate", true, "")
 	amortize := flag.Bool("amortize", true, "")
@@ -99,6 +108,21 @@ func main() {
 		return
 	}
 
+	var specs []PeerSpec
+	meshByIP := make(map[string]PeerSpec)
+	if *peersFile != "" {
+		raw, err := os.ReadFile(*peersFile)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := json.Unmarshal(raw, &specs); err != nil {
+			log.Fatal(err)
+		}
+		for _, p := range specs {
+			meshByIP[hostOf(p.Addr)] = p
+		}
+	}
+
 	rawPC, err := net.ListenPacket("udp4", *listen)
 	if err != nil {
 		log.Fatal(err)
@@ -108,7 +132,7 @@ func main() {
 	tlsCfg := selfSignedTLS()
 	qCfg := &quic.Config{
 		MaxIdleTimeout:          30 * time.Second,
-		MaxIncomingUniStreams:   4096,
+		MaxIncomingUniStreams:   8192,
 		DisablePathMTUDiscovery: true,
 	}
 	ln, err := tr.Listen(tlsCfg, qCfg)
@@ -159,49 +183,60 @@ func main() {
 			if err != nil {
 				return
 			}
-			incID++
-			pc := node.RegisterPeer(incID, conn.RemoteAddr().String(), false, false, false, conn)
-			if sea != nil {
-				sea.AttachPeer(pc)
+			raddr := conn.RemoteAddr().String()
+			if spec, ok := meshByIP[hostOf(raddr)]; ok {
+				pc := node.RegisterPeer(spec.ID, raddr, spec.IsMesh, spec.IsDC, spec.IsStaked, conn)
+				if sea != nil {
+					sea.AttachPeer(pc)
+				}
+			} else {
+				incID++
+				pc := node.RegisterPeer(incID, raddr, false, false, false, conn)
+				if sea != nil {
+					sea.AttachPeer(pc)
+				}
 			}
 		}
 	}()
 
-	time.Sleep(800 * time.Millisecond)
+	time.Sleep(500 * time.Millisecond)
 
 	if *isSybil && *sybilTargets != "" {
+		time.Sleep(2000 * time.Millisecond)
 		targets := strings.Split(*sybilTargets, ",")
 		runSybilFlood(ctx, tr, tlsCfg, qCfg, targets, *sybilReconnects, *sybilBurst, *slots, *slotMs)
 		<-ctx.Done()
 		os.Exit(0)
 	}
 
-	if *peersFile != "" {
-		raw, err := os.ReadFile(*peersFile)
-		if err != nil {
-			log.Fatal(err)
+	var wg sync.WaitGroup
+	for _, p := range specs {
+		if *nodeID >= p.ID {
+			continue
 		}
-		var specs []PeerSpec
-		if err := json.Unmarshal(raw, &specs); err != nil {
-			log.Fatal(err)
-		}
-		for _, p := range specs {
-			raddr, err := net.ResolveUDPAddr("udp4", p.Addr)
+		wg.Add(1)
+		go func(spec PeerSpec) {
+			defer wg.Done()
+			raddr, err := net.ResolveUDPAddr("udp4", spec.Addr)
 			if err != nil {
-				continue
+				return
 			}
-			conn, err := tr.Dial(ctx, raddr, tlsCfg, qCfg)
-			if err != nil {
-				continue
+			for attempt := 0; attempt < 3; attempt++ {
+				conn, err := tr.Dial(ctx, raddr, tlsCfg, qCfg)
+				if err == nil {
+					pc := node.RegisterPeer(spec.ID, spec.Addr, spec.IsMesh, spec.IsDC, spec.IsStaked, conn)
+					if sea != nil {
+						sea.AttachPeer(pc)
+					}
+					return
+				}
+				time.Sleep(150 * time.Millisecond)
 			}
-			pc := node.RegisterPeer(p.ID, p.Addr, p.IsMesh, p.IsDC, p.IsStaked, conn)
-			if sea != nil {
-				sea.AttachPeer(pc)
-			}
-		}
+		}(p)
 	}
+	wg.Wait()
 
-	time.Sleep(500 * time.Millisecond)
+	time.Sleep(2000 * time.Millisecond)
 
 	if *isOrigin {
 		for s := 0; s < *slots; s++ {
