@@ -38,6 +38,7 @@ type seaObject struct {
 	count     int
 	decoded   bool
 	firstSeen time.Time
+	emitNs    int64
 	slot      uint64
 }
 
@@ -110,12 +111,12 @@ func (s *SeacastNode) Broadcast(slot uint64, root [32]byte, payload []byte) erro
 	if err := enc.Encode(shards); err != nil {
 		return err
 	}
-	obj := &seaObject{decoded: true, firstSeen: time.Now(), slot: slot, count: SeaTotalShards}
+	emitNs := time.Now().UnixNano()
+	obj := &seaObject{decoded: true, firstSeen: time.Now(), emitNs: emitNs, slot: slot, count: SeaTotalShards}
 	for i := 0; i < SeaTotalShards; i++ {
 		obj.shards[i] = shards[i]
 		obj.haveMask |= 1 << i
 	}
-	s.Node.RecordEmitTime(root, time.Now())
 	s.mu.Lock()
 	s.objects[root] = obj
 	s.mu.Unlock()
@@ -129,7 +130,7 @@ func (s *SeacastNode) Broadcast(slot uint64, root [32]byte, payload []byte) erro
 	for j := 0; j < SeaTotalShards; j++ {
 		for r := 0; r < 2 && r < len(peers); r++ {
 			w := peers[(j+r)%len(peers)]
-			go s.sendSeaChunk(w, slot, root, uint8(j), shards[j], false)
+			go s.sendSeaChunk(w, slot, emitNs, root, uint8(j), shards[j], false)
 		}
 	}
 	return nil
@@ -143,9 +144,13 @@ func (s *SeacastNode) handleStream(pc *PeerConn, st quic.ReceiveStream) {
 	switch kind[0] {
 	case SeaFrameChunk:
 		var slot uint64
+		var emitNs int64
 		var root [32]byte
 		var idx [1]byte
 		if err := binary.Read(st, binary.BigEndian, &slot); err != nil {
+			return
+		}
+		if err := binary.Read(st, binary.BigEndian, &emitNs); err != nil {
 			return
 		}
 		if _, err := io.ReadFull(st, root[:]); err != nil {
@@ -158,7 +163,7 @@ func (s *SeacastNode) handleStream(pc *PeerConn, st quic.ReceiveStream) {
 		if _, err := io.ReadFull(st, data); err != nil {
 			return
 		}
-		s.onSeaChunk(pc, slot, root, idx[0], data)
+		s.onSeaChunk(pc, slot, emitNs, root, idx[0], data)
 	case SeaFrameHave:
 		var root [32]byte
 		var mask uint64
@@ -182,25 +187,27 @@ func (s *SeacastNode) handleStream(pc *PeerConn, st quic.ReceiveStream) {
 		obj := s.objects[root]
 		var chunk []byte
 		var slot uint64
+		var emitNs int64
 		if obj != nil && idx[0] < SeaTotalShards {
 			chunk = obj.shards[idx[0]]
 			slot = obj.slot
+			emitNs = obj.emitNs
 		}
 		s.mu.Unlock()
 		if chunk != nil {
-			go s.sendSeaChunk(pc, slot, root, idx[0], chunk, true)
+			go s.sendSeaChunk(pc, slot, emitNs, root, idx[0], chunk, true)
 		}
 	}
 }
 
-func (s *SeacastNode) onSeaChunk(pc *PeerConn, slot uint64, root [32]byte, idx uint8, data []byte) {
+func (s *SeacastNode) onSeaChunk(pc *PeerConn, slot uint64, emitNs int64, root [32]byte, idx uint8, data []byte) {
 	if idx >= SeaTotalShards {
 		return
 	}
 	s.mu.Lock()
 	obj := s.objects[root]
 	if obj == nil {
-		obj = &seaObject{firstSeen: time.Now(), slot: slot}
+		obj = &seaObject{firstSeen: time.Now(), emitNs: emitNs, slot: slot}
 		s.objects[root] = obj
 	}
 	if obj.shards[idx] != nil {
@@ -219,13 +226,11 @@ func (s *SeacastNode) onSeaChunk(pc *PeerConn, slot uint64, root [32]byte, idx u
 	s.mu.Unlock()
 
 	if justDecoded {
-		s.Node.mu.Lock()
-		t0 := s.Node.emitTimes[root]
-		s.Node.mu.Unlock()
-		if t0.IsZero() {
-			t0 = obj.firstSeen
+		latMs := float64(time.Now().UnixNano()-emitNs) / 1e6
+		if latMs < 0 {
+			latMs = 0
 		}
-		s.Node.recordDecode(root, slot, time.Since(t0), 1, 0)
+		s.Node.recordDecodeMs(root, slot, latMs, 1, 0)
 	}
 
 	fan := 2
@@ -246,7 +251,7 @@ func (s *SeacastNode) onSeaChunk(pc *PeerConn, slot uint64, root [32]byte, idx u
 		}
 		if pushed < fan {
 			pushed++
-			go s.sendSeaChunk(w, slot, root, idx, data, false)
+			go s.sendSeaChunk(w, slot, emitNs, root, idx, data, false)
 		} else {
 			go s.sendSeaHave(w, root, mask)
 		}
@@ -281,14 +286,14 @@ func (s *SeacastNode) onSeaHave(pc *PeerConn, root [32]byte, mask uint64) {
 	}
 }
 
-func (s *SeacastNode) sendSeaChunk(w *PeerConn, slot uint64, root [32]byte, idx uint8, data []byte, isPull bool) {
+func (s *SeacastNode) sendSeaChunk(w *PeerConn, slot uint64, emitNs int64, root [32]byte, idx uint8, data []byte, isPull bool) {
 	s.mu.Lock()
 	already := (s.peerHave[w.ID][root] & (1 << idx)) != 0
 	s.mu.Unlock()
 	if already {
 		return
 	}
-	s.paceAcquire(SeaChunkSize + 42)
+	s.paceAcquire(SeaChunkSize + 50)
 	s.mu.Lock()
 	already = (s.peerHave[w.ID][root] & (1 << idx)) != 0
 	s.mu.Unlock()
@@ -300,11 +305,12 @@ func (s *SeacastNode) sendSeaChunk(w *PeerConn, slot uint64, root [32]byte, idx 
 		return
 	}
 	defer st.Close()
-	var hdr [1 + 8 + 32 + 1]byte
+	var hdr [1 + 8 + 8 + 32 + 1]byte
 	hdr[0] = SeaFrameChunk
 	binary.BigEndian.PutUint64(hdr[1:9], slot)
-	copy(hdr[9:41], root[:])
-	hdr[41] = idx
+	binary.BigEndian.PutUint64(hdr[9:17], uint64(emitNs))
+	copy(hdr[17:49], root[:])
+	hdr[49] = idx
 	_, _ = st.Write(hdr[:])
 	_, _ = st.Write(data)
 	if isPull {
