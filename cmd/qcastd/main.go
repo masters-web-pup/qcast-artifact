@@ -13,7 +13,6 @@ import (
 	"math/big"
 	"net"
 	"os"
-	"runtime"
 	"strings"
 	"time"
 
@@ -99,16 +98,12 @@ func main() {
 		qcrypto.RunBenchmark(*benchMerkle)
 		return
 	}
-	if *sharedCPU {
-		runtime.GOMAXPROCS(*workers)
-	}
 
 	rawPC, err := net.ListenPacket("udp4", *listen)
 	if err != nil {
 		log.Fatal(err)
 	}
 	tr := &quic.Transport{Conn: netwrap.Wrap(rawPC)}
-	defer tr.Close()
 
 	tlsCfg := selfSignedTLS()
 	qCfg := &quic.Config{
@@ -120,7 +115,6 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer ln.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*durationSec)*time.Second)
 	defer cancel()
@@ -179,7 +173,7 @@ func main() {
 		targets := strings.Split(*sybilTargets, ",")
 		runSybilFlood(ctx, tr, tlsCfg, qCfg, targets, *sybilReconnects, *sybilBurst, *slots, *slotMs)
 		<-ctx.Done()
-		return
+		os.Exit(0)
 	}
 
 	if *peersFile != "" {
@@ -240,6 +234,7 @@ func main() {
 	if err := node.DumpMetrics(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 	}
+	os.Exit(0)
 }
 
 func runSybilFlood(ctx context.Context, tr *quic.Transport, tlsCfg *tls.Config, qCfg *quic.Config, targets []string, reconnects, burst, slots, slotMs int) {
