@@ -1,0 +1,1251 @@
+package relay
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/csv"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	qcrypto "qcast/internal/crypto"
+	"github.com/quic-go/quic-go"
+)
+
+const (
+	FrameChunk       byte = 1
+	FramePull        byte = 2
+	FrameHave        byte = 3
+	FrameBeacon      byte = 4
+	FrameGossipFull  byte = 5
+	MaxH             uint8 = 6
+	HeaderWireBytes        = 3100
+	MetaWireBytes          = 192
+	OrphanMaxPerPeer       = 4
+	OrphanTTL              = 50 * time.Millisecond
+	RMaxPerAggSlot         = 2
+	UntrPerPrefix          = 4
+	GlobalSTARKCap         = 16
+	MaxRepairPerRoot       = 32
+	RepairReplyCap         = 4
+)
+
+type Config struct {
+	NodeID              int
+	Mode                string
+	IsDC                bool
+	IsByzantine         bool
+	IsSybil             bool
+	ByzMode             string
+	FanoutHome          int
+	FanoutDC            int
+	EnableGate          bool
+	EnableAmortize      bool
+	EnableAdaptiveRep   bool
+	EnableAdaptiveFan   bool
+	EnableHaveCancel    bool
+	EnableReencode      bool
+	EnableCacheMerkle   bool
+	EnableCutThrough    bool
+	EnablePullRepair    bool
+	EnablePerigee       bool
+	StopForwardOnDecode bool
+	FixedRepairMs       int
+	VerifyMicros        int
+	StarkVerifyMicros   int
+	VerifierWorkers     int
+	SharedCPUContend    bool
+	SlotDurationMs      int
+	MetricsPath         string
+}
+
+type Header struct {
+	Slot        uint64
+	CommitteeID uint32
+	AggID       uint32
+	Root        [32]byte
+	SigValid    byte
+	SigBlob     [3051]byte
+}
+
+type ChunkFrame struct {
+	Root     [32]byte
+	ChunkIdx uint8
+	H        uint8
+	HasHdr   bool
+	Hdr      Header
+	Proof    [qcrypto.ProofDepth][32]byte
+	Payload  []byte
+}
+
+type PeerConn struct {
+	ID         int
+	Addr       string
+	Prefix     string
+	IsMesh     bool
+	IsDC       bool
+	IsStaked   bool
+	Conn       quic.Connection
+	mu         sync.Mutex
+	sentHeader map[[32]byte]bool
+	peerHave   map[[32]byte]uint32
+	rttSamples []int64
+	strikes    int
+	peerTok    int
+}
+
+type rootState struct {
+	hdr          Header
+	shards       [qcrypto.TotalShards][]byte
+	leafHashes   [qcrypto.TotalShards][32]byte
+	hasLeaf      [qcrypto.TotalShards]bool
+	haveMask     uint32
+	count        int
+	decoded      bool
+	firstSeen    time.Time
+	decodeTime   time.Time
+	repairTicks  int
+	evicted      bool
+	fwdOut       int
+	repairSent   int
+	maxFwdH      [qcrypto.TotalShards]uint8
+	sentChildren [qcrypto.TotalShards]map[int]bool
+	peerChunkH   [qcrypto.TotalShards]map[int]uint8
+	cancelRepair chan struct{}
+}
+
+type pendingItem struct {
+	peer  *PeerConn
+	frame *ChunkFrame
+}
+
+type orphanEntry struct {
+	frame   *ChunkFrame
+	expires time.Time
+}
+
+type DecodeRecord struct {
+	RootHex  string
+	Slot     uint64
+	Latency  float64
+	HFirst   uint8
+	ViaPulls int
+}
+
+type Metrics struct {
+	PushBytes     atomic.Uint64
+	PullBytes     atomic.Uint64
+	HeaderBytes   atomic.Uint64
+	ControlBytes  atomic.Uint64
+	ByH           [7]atomic.Uint64
+	Verifies      atomic.Uint64
+	Dropped       atomic.Uint64
+	StarkVerifies atomic.Uint64
+	StarkDropped  atomic.Uint64
+	CodewordBans  atomic.Uint64
+	mu            sync.Mutex
+	Decodes       []DecodeRecord
+}
+
+type Node struct {
+	Cfg             Config
+	Metrics         Metrics
+	mu              sync.Mutex
+	peers           map[int]*PeerConn
+	verifiedRoots   map[[32]byte]*rootState
+	rejectedRoots   map[[32]byte]bool
+	slotBannedAgg   map[uint64]map[uint32]bool
+	rootCnt         map[uint64]map[uint32]int
+	inflightAggCnt  map[uint64]map[uint32]int
+	inflightRoots   map[[32]byte][]pendingItem
+	orphans         map[int][]orphanEntry
+	untrPrefixUsed  map[string]int
+	activeRoots     map[[32]byte]bool
+	beaconsSeen     map[uint64]map[uint32]time.Time
+	emitTimes       map[[32]byte]time.Time
+	starkTokens     int
+	deferredSTARK   [][32]byte
+	verifySem       chan struct{}
+	starkSem        chan struct{}
+	ctx             context.Context
+	cancel          context.CancelFunc
+}
+
+func NewNode(ctx context.Context, cfg Config) *Node {
+	c, cancel := context.WithCancel(ctx)
+	w := cfg.VerifierWorkers
+	if w <= 0 {
+		w = 4
+	}
+	return &Node{
+		Cfg:            cfg,
+		peers:          make(map[int]*PeerConn),
+		verifiedRoots:  make(map[[32]byte]*rootState),
+		rejectedRoots:  make(map[[32]byte]bool),
+		slotBannedAgg:  make(map[uint64]map[uint32]bool),
+		rootCnt:        make(map[uint64]map[uint32]int),
+		inflightAggCnt: make(map[uint64]map[uint32]int),
+		inflightRoots:  make(map[[32]byte][]pendingItem),
+		orphans:        make(map[int][]orphanEntry),
+		untrPrefixUsed: make(map[string]int),
+		activeRoots:    make(map[[32]byte]bool),
+		beaconsSeen:    make(map[uint64]map[uint32]time.Time),
+		emitTimes:      make(map[[32]byte]time.Time),
+		starkTokens:    GlobalSTARKCap,
+		verifySem:      make(chan struct{}, w),
+		starkSem:       make(chan struct{}, w),
+		ctx:            c,
+		cancel:         cancel,
+	}
+}
+
+func PrefixKey(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
+	}
+	if ip.Is4() {
+		p, _ := ip.Prefix(24)
+		return p.Masked().String()
+	}
+	p, _ := ip.Prefix(48)
+	return p.Masked().String()
+}
+
+func (n *Node) RegisterPeer(id int, addr string, isMesh, isDC, isStaked bool, conn quic.Connection) *PeerConn {
+	pc := &PeerConn{
+		ID:         id,
+		Addr:       addr,
+		Prefix:     PrefixKey(addr),
+		IsMesh:     isMesh,
+		IsDC:       isDC,
+		IsStaked:   isStaked,
+		Conn:       conn,
+		sentHeader: make(map[[32]byte]bool),
+		peerHave:   make(map[[32]byte]uint32),
+		peerTok:    16,
+	}
+	n.mu.Lock()
+	n.peers[id] = pc
+	n.mu.Unlock()
+	go n.acceptStreams(pc)
+	return pc
+}
+
+func (n *Node) RecordEmitTime(root [32]byte, t time.Time) {
+	n.mu.Lock()
+	n.emitTimes[root] = t
+	n.mu.Unlock()
+}
+
+func (n *Node) acceptStreams(pc *PeerConn) {
+	for {
+		st, err := pc.Conn.AcceptUniStream(n.ctx)
+		if err != nil {
+			return
+		}
+		go n.handleUniStream(pc, st)
+	}
+}
+
+func (n *Node) handleUniStream(pc *PeerConn, st quic.ReceiveStream) {
+	var kind [1]byte
+	if _, err := io.ReadFull(st, kind[:]); err != nil {
+		return
+	}
+	switch kind[0] {
+	case FrameChunk:
+		f, err := readChunkFrame(st)
+		if err != nil {
+			return
+		}
+		n.OnChunk(pc, f)
+	case FramePull:
+		var root [32]byte
+		var mask uint32
+		if _, err := io.ReadFull(st, root[:]); err != nil {
+			return
+		}
+		if err := binary.Read(st, binary.BigEndian, &mask); err != nil {
+			return
+		}
+		n.onPullChunks(pc, root, mask)
+	case FrameHave:
+		var root [32]byte
+		var mask uint32
+		if _, err := io.ReadFull(st, root[:]); err != nil {
+			return
+		}
+		if err := binary.Read(st, binary.BigEndian, &mask); err != nil {
+			return
+		}
+		pc.mu.Lock()
+		pc.peerHave[root] |= mask
+		pc.mu.Unlock()
+	case FrameBeacon:
+		var slot uint64
+		var bucket uint32
+		if err := binary.Read(st, binary.BigEndian, &slot); err != nil {
+			return
+		}
+		if err := binary.Read(st, binary.BigEndian, &bucket); err != nil {
+			return
+		}
+		n.mu.Lock()
+		if n.beaconsSeen[slot] == nil {
+			n.beaconsSeen[slot] = make(map[uint32]time.Time)
+		}
+		n.beaconsSeen[slot][bucket] = time.Now()
+		n.mu.Unlock()
+	case FrameGossipFull:
+		var root [32]byte
+		var slot uint64
+		if _, err := io.ReadFull(st, root[:]); err != nil {
+			return
+		}
+		if err := binary.Read(st, binary.BigEndian, &slot); err != nil {
+			return
+		}
+		var sz uint32
+		if err := binary.Read(st, binary.BigEndian, &sz); err != nil {
+			return
+		}
+		buf := make([]byte, sz)
+		if _, err := io.ReadFull(st, buf); err != nil {
+			return
+		}
+		n.onGossipFull(pc, root, slot, buf)
+	}
+}
+
+func (n *Node) onGossipFull(pc *PeerConn, root [32]byte, slot uint64, payload []byte) {
+	n.mu.Lock()
+	if _, ok := n.verifiedRoots[root]; ok {
+		n.mu.Unlock()
+		return
+	}
+	rs := &rootState{
+		hdr:        Header{Slot: slot, Root: root},
+		decoded:    true,
+		firstSeen:  time.Now(),
+		decodeTime: time.Now(),
+	}
+	n.verifiedRoots[root] = rs
+	t0 := n.emitTimes[root]
+	if t0.IsZero() {
+		t0 = rs.firstSeen
+	}
+	peers := n.orderedPeersLocked(pc.ID, 8)
+	n.mu.Unlock()
+
+	n.recordDecode(root, slot, time.Since(t0), 1, 0)
+	if n.Cfg.IsByzantine {
+		return
+	}
+	for _, w := range peers {
+		go n.sendGossipFull(w, root, slot, payload)
+	}
+}
+
+func (n *Node) sendGossipFull(w *PeerConn, root [32]byte, slot uint64, payload []byte) {
+	st, err := w.Conn.OpenUniStreamSync(n.ctx)
+	if err != nil {
+		return
+	}
+	defer st.Close()
+	var hdr [1 + 32 + 8 + 4]byte
+	hdr[0] = FrameGossipFull
+	copy(hdr[1:33], root[:])
+	binary.BigEndian.PutUint64(hdr[33:41], slot)
+	binary.BigEndian.PutUint32(hdr[41:45], uint32(len(payload)))
+	if _, err := st.Write(hdr[:]); err != nil {
+		return
+	}
+	if _, err := st.Write(payload); err != nil {
+		return
+	}
+	n.Metrics.PushBytes.Add(uint64(len(hdr) + len(payload)))
+}
+
+func (n *Node) OriginBroadcast(slot uint64, committeeID, aggID uint32, payload []byte) ([32]byte, error) {
+	if n.Cfg.Mode == "gossipsub" {
+		root := sha256.Sum256(payload)
+		n.RecordEmitTime(root, time.Now())
+		n.mu.Lock()
+		peers := n.orderedPeersLocked(-1, 8)
+		n.verifiedRoots[root] = &rootState{decoded: true, firstSeen: time.Now()}
+		n.mu.Unlock()
+		for _, w := range peers {
+			go n.sendGossipFull(w, root, slot, payload)
+		}
+		return root, nil
+	}
+	shards, tree, err := qcrypto.EncodeProof(payload)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	hdr := Header{
+		Slot:        slot,
+		CommitteeID: committeeID,
+		AggID:       aggID,
+		Root:        tree.Root,
+		SigValid:    1,
+	}
+	n.RecordEmitTime(tree.Root, time.Now())
+	rs := &rootState{
+		hdr:       hdr,
+		decoded:   true,
+		firstSeen: time.Now(),
+		haveMask:  (1 << qcrypto.TotalShards) - 1,
+		count:     qcrypto.TotalShards,
+	}
+	for i := 0; i < qcrypto.TotalShards; i++ {
+		rs.shards[i] = shards[i]
+		rs.leafHashes[i] = tree.Leaves[i]
+		rs.hasLeaf[i] = true
+	}
+	n.mu.Lock()
+	n.verifiedRoots[tree.Root] = rs
+	peers := n.orderedPeersLocked(-1, 16)
+	n.mu.Unlock()
+	if len(peers) == 0 {
+		return tree.Root, nil
+	}
+	for _, w := range peers {
+		go n.sendBeacon(w, slot, committeeID)
+	}
+	stripe := 8
+	if len(peers) < stripe {
+		stripe = len(peers)
+	}
+	for j := 0; j < qcrypto.TotalShards; j++ {
+		f := &ChunkFrame{
+			Root:     tree.Root,
+			ChunkIdx: uint8(j),
+			H:        MaxH,
+			HasHdr:   true,
+			Hdr:      hdr,
+			Proof:    tree.Proof(j),
+			Payload:  shards[j],
+		}
+		for s := 0; s < 2 && s < stripe; s++ {
+			target := peers[(j+s)%stripe]
+			go n.sendChunk(target, f, false)
+		}
+	}
+	return tree.Root, nil
+}
+
+func (n *Node) OnChunk(pc *PeerConn, f *ChunkFrame) {
+	if len(f.Payload) != qcrypto.ChunkSize || f.ChunkIdx >= qcrypto.TotalShards || f.H > MaxH {
+		n.Metrics.Dropped.Add(1)
+		return
+	}
+	n.Metrics.ByH[f.H].Add(1)
+
+	n.mu.Lock()
+	if n.rejectedRoots[f.Root] {
+		n.mu.Unlock()
+		n.Metrics.Dropped.Add(1)
+		return
+	}
+	rs, verified := n.verifiedRoots[f.Root]
+	if verified && n.isSlotBannedLocked(rs.hdr.Slot, rs.hdr.AggID) {
+		n.mu.Unlock()
+		n.Metrics.Dropped.Add(1)
+		return
+	}
+	if !verified {
+		if !n.Cfg.EnableGate {
+			n.mu.Unlock()
+			n.verifyHeaderUnlocked(pc, f, false)
+			return
+		}
+		if q, inflight := n.inflightRoots[f.Root]; inflight {
+			if len(q) < 4 {
+				meshCnt := 0
+				for _, it := range q {
+					if it.peer.IsMesh {
+						meshCnt++
+					}
+				}
+				if pc.IsMesh || len(q)-meshCnt < 2 {
+					n.inflightRoots[f.Root] = append(q, pendingItem{peer: pc, frame: f})
+				}
+			}
+			n.mu.Unlock()
+			return
+		}
+		if !f.HasHdr {
+			if pc.IsMesh {
+				n.bufferOrphanLocked(pc.ID, f)
+			}
+			n.mu.Unlock()
+			return
+		}
+		if n.isSlotBannedLocked(f.Hdr.Slot, f.Hdr.AggID) {
+			n.mu.Unlock()
+			n.Metrics.Dropped.Add(1)
+			return
+		}
+		if !n.reserveRootSlotLocked(f.Hdr.Slot, f.Hdr.AggID) {
+			n.mu.Unlock()
+			n.Metrics.Dropped.Add(1)
+			return
+		}
+		if pc.peerTok <= 0 {
+			n.releaseRootSlotLocked(f.Hdr.Slot, f.Hdr.AggID, false)
+			n.mu.Unlock()
+			n.Metrics.Dropped.Add(1)
+			return
+		}
+		pc.peerTok--
+		preDebited := false
+		if !pc.IsMesh && !pc.IsStaked {
+			if n.untrPrefixUsed[pc.Prefix] >= UntrPerPrefix {
+				pc.peerTok++
+				n.releaseRootSlotLocked(f.Hdr.Slot, f.Hdr.AggID, false)
+				n.mu.Unlock()
+				n.Metrics.Dropped.Add(1)
+				return
+			}
+			n.untrPrefixUsed[pc.Prefix]++
+			preDebited = true
+		}
+		n.inflightRoots[f.Root] = nil
+		n.mu.Unlock()
+		n.verifyHeaderUnlocked(pc, f, preDebited)
+		return
+	}
+	n.mu.Unlock()
+	n.processVerifiedChunk(pc, rs, f)
+}
+
+func (n *Node) verifyHeaderUnlocked(pc *PeerConn, f *ChunkFrame, preDebited bool) {
+	n.verifySem <- struct{}{}
+	n.Metrics.Verifies.Add(1)
+	if n.Cfg.VerifyMicros > 0 {
+		burnCPU(time.Duration(n.Cfg.VerifyMicros)*time.Microsecond, n.Cfg.SharedCPUContend)
+	}
+	<-n.verifySem
+
+	valid := f.Hdr.SigValid == 1
+	if !valid {
+		n.mu.Lock()
+		if n.Cfg.EnableGate {
+			n.releaseRootSlotLocked(f.Hdr.Slot, f.Hdr.AggID, false)
+			pending := n.inflightRoots[f.Root]
+			delete(n.inflightRoots, f.Root)
+			n.mu.Unlock()
+			_ = pc.Conn.CloseWithError(1, "invalid header signature")
+			for _, it := range pending {
+				if it.frame.HasHdr {
+					n.OnChunk(it.peer, it.frame)
+					break
+				}
+			}
+			return
+		}
+		n.mu.Unlock()
+		return
+	}
+
+	n.mu.Lock()
+	if preDebited && n.untrPrefixUsed[pc.Prefix] > 0 {
+		n.untrPrefixUsed[pc.Prefix]--
+	}
+	if n.Cfg.EnableGate {
+		n.releaseRootSlotLocked(f.Hdr.Slot, f.Hdr.AggID, true)
+	}
+	rs, exists := n.verifiedRoots[f.Root]
+	if !exists {
+		rs = &rootState{
+			hdr:          f.Hdr,
+			firstSeen:    time.Now(),
+			cancelRepair: make(chan struct{}),
+		}
+		n.verifiedRoots[f.Root] = rs
+		n.activeRoots[f.Root] = true
+		if n.Cfg.EnablePullRepair {
+			go n.repairLoop(f.Root, rs)
+		}
+	}
+	pending := n.inflightRoots[f.Root]
+	delete(n.inflightRoots, f.Root)
+	orphs := n.popOrphansLocked(f.Root)
+	n.mu.Unlock()
+
+	n.processVerifiedChunk(pc, rs, f)
+	for _, it := range pending {
+		n.processVerifiedChunk(it.peer, rs, it.frame)
+	}
+	for _, it := range orphs {
+		n.processVerifiedChunk(it.peer, rs, it.frame)
+	}
+}
+
+func (n *Node) processVerifiedChunk(pc *PeerConn, rs *rootState, f *ChunkFrame) {
+	leaf, ok := qcrypto.VerifyProof(f.ChunkIdx, f.Payload, f.Proof, f.Root)
+	if !ok {
+		pc.mu.Lock()
+		pc.strikes++
+		kick := pc.strikes >= 2
+		pc.mu.Unlock()
+		if kick {
+			_ = pc.Conn.CloseWithError(2, "invalid merkle proof")
+		}
+		return
+	}
+
+	n.mu.Lock()
+	if rs.peerChunkH[f.ChunkIdx] == nil {
+		rs.peerChunkH[f.ChunkIdx] = make(map[int]uint8)
+	}
+	if prevH, seen := rs.peerChunkH[f.ChunkIdx][pc.ID]; seen && f.H > prevH {
+		n.mu.Unlock()
+		_ = pc.Conn.CloseWithError(3, "ascending H from same peer")
+		return
+	}
+	rs.peerChunkH[f.ChunkIdx][pc.ID] = f.H
+
+	isNew := rs.shards[f.ChunkIdx] == nil
+	if isNew {
+		cp := make([]byte, qcrypto.ChunkSize)
+		copy(cp, f.Payload)
+		rs.shards[f.ChunkIdx] = cp
+		rs.leafHashes[f.ChunkIdx] = leaf
+		rs.hasLeaf[f.ChunkIdx] = true
+		rs.haveMask |= 1 << f.ChunkIdx
+		rs.count++
+	}
+	if n.Cfg.EnableHaveCancel && isNew {
+		for _, w := range n.peers {
+			if w.ID != pc.ID {
+				go n.sendHave(w, f.Root, rs.haveMask)
+			}
+		}
+	}
+
+	shouldForward := false
+	var targets []*PeerConn
+	fanout := n.currentFanoutLocked()
+	skipOnDecoded := n.Cfg.StopForwardOnDecode && rs.decoded
+	if !n.Cfg.IsByzantine && !skipOnDecoded && n.Cfg.EnableCutThrough && f.H >= 2 && f.H > rs.maxFwdH[f.ChunkIdx] {
+		if rs.sentChildren[f.ChunkIdx] == nil {
+			rs.sentChildren[f.ChunkIdx] = make(map[int]bool)
+		}
+		maxPerChunk := 2 * fanout
+		if f.H >= 4 && len(rs.sentChildren[f.ChunkIdx]) >= maxPerChunk {
+			maxPerChunk += fanout
+		}
+		if len(rs.sentChildren[f.ChunkIdx]) < maxPerChunk && rs.fwdOut < 2*qcrypto.TotalShards*fanout {
+			rs.maxFwdH[f.ChunkIdx] = f.H
+			targets = n.selectChildrenLocked(pc.ID, rs.sentChildren[f.ChunkIdx], f.Root, f.ChunkIdx, fanout)
+			for _, w := range targets {
+				rs.sentChildren[f.ChunkIdx][w.ID] = true
+				rs.fwdOut++
+			}
+			shouldForward = len(targets) > 0
+		}
+	}
+
+	triggerDecode := isNew && rs.count == qcrypto.DataShards && !rs.decoded
+	var recShards [qcrypto.TotalShards][]byte
+	var recLeaves [qcrypto.TotalShards][32]byte
+	var recHas [qcrypto.TotalShards]bool
+	var hdrCopy Header
+	var t0 time.Time
+	var pullTicks int
+	if triggerDecode {
+		rs.decoded = true
+		rs.decodeTime = time.Now()
+		delete(n.activeRoots, f.Root)
+		if rs.cancelRepair != nil {
+			select {
+			case <-rs.cancelRepair:
+			default:
+				close(rs.cancelRepair)
+			}
+		}
+		recShards = rs.shards
+		recLeaves = rs.leafHashes
+		recHas = rs.hasLeaf
+		hdrCopy = rs.hdr
+		pullTicks = rs.repairTicks
+		t0 = n.emitTimes[f.Root]
+		if t0.IsZero() {
+			t0 = rs.firstSeen
+		}
+	}
+	n.mu.Unlock()
+
+	if shouldForward {
+		fwd := &ChunkFrame{
+			Root:     f.Root,
+			ChunkIdx: f.ChunkIdx,
+			H:        f.H - 1,
+			Hdr:      rs.hdr,
+			Proof:    f.Proof,
+			Payload:  f.Payload,
+		}
+		for _, w := range targets {
+			go n.sendChunk(w, fwd, false)
+		}
+	}
+
+	if triggerDecode {
+		payload, err := qcrypto.DecodeAndVerify(recShards, recLeaves, recHas, f.Root, n.Cfg.EnableCacheMerkle, n.Cfg.EnableReencode)
+		if err != nil {
+			n.Metrics.CodewordBans.Add(1)
+			n.banAndPurge(f.Root, hdrCopy.Slot, hdrCopy.AggID)
+			return
+		}
+		n.recordDecode(f.Root, hdrCopy.Slot, time.Since(t0), f.H, pullTicks)
+		if !n.Cfg.EnableCutThrough && !n.Cfg.IsByzantine {
+			n.forwardAfterDecode(pc.ID, rs)
+		}
+		go n.verifySTARKStage2(f.Root, hdrCopy, payload)
+	}
+}
+
+func (n *Node) forwardAfterDecode(excludeID int, rs *rootState) {
+	n.mu.Lock()
+	fanout := n.currentFanoutLocked()
+	peers := n.orderedPeersLocked(excludeID, fanout)
+	n.mu.Unlock()
+	tree, err := qcrypto.BuildTree(rs.shards[:])
+	if err != nil {
+		return
+	}
+	for j := 0; j < qcrypto.TotalShards; j++ {
+		if rs.shards[j] == nil {
+			continue
+		}
+		f := &ChunkFrame{
+			Root:     rs.hdr.Root,
+			ChunkIdx: uint8(j),
+			H:        MaxH - 1,
+			Hdr:      rs.hdr,
+			Proof:    tree.Proof(j),
+			Payload:  rs.shards[j],
+		}
+		for _, w := range peers {
+			go n.sendChunk(w, f, false)
+		}
+	}
+}
+
+func (n *Node) verifySTARKStage2(root [32]byte, hdr Header, payload []byte) {
+	n.mu.Lock()
+	if n.Cfg.EnableGate && n.starkTokens <= 0 {
+		if len(n.deferredSTARK) >= 8 {
+			n.deferredSTARK = n.deferredSTARK[1:]
+		}
+		n.deferredSTARK = append(n.deferredSTARK, root)
+		n.mu.Unlock()
+		n.Metrics.StarkDropped.Add(1)
+		return
+	}
+	n.starkTokens--
+	n.mu.Unlock()
+
+	n.starkSem <- struct{}{}
+	n.Metrics.StarkVerifies.Add(1)
+	if n.Cfg.StarkVerifyMicros > 0 {
+		burnCPU(time.Duration(n.Cfg.StarkVerifyMicros)*time.Microsecond, n.Cfg.SharedCPUContend)
+	}
+	<-n.starkSem
+
+	if len(payload) == 0 {
+		n.banAndPurge(root, hdr.Slot, hdr.AggID)
+	}
+}
+
+func (n *Node) repairLoop(root [32]byte, rs *rootState) {
+	for attempt := 0; ; attempt++ {
+		n.mu.Lock()
+		if rs.decoded || rs.evicted {
+			n.mu.Unlock()
+			return
+		}
+		act := len(n.activeRoots)
+		if act < 1 {
+			act = 1
+		}
+		delayMs := n.Cfg.FixedRepairMs
+		if n.Cfg.EnableAdaptiveRep {
+			delayMs = 250 + 120*(act-1) + 100*attempt
+			if delayMs > 1200 {
+				delayMs = 1200
+			}
+		}
+		n.mu.Unlock()
+
+		timer := time.NewTimer(time.Duration(delayMs) * time.Millisecond)
+		select {
+		case <-n.ctx.Done():
+			timer.Stop()
+			return
+		case <-rs.cancelRepair:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+
+		n.mu.Lock()
+		if rs.decoded || rs.evicted {
+			n.mu.Unlock()
+			return
+		}
+		rs.repairTicks++
+		if rs.repairTicks > 3 {
+			rs.evicted = true
+			delete(n.activeRoots, root)
+			n.mu.Unlock()
+			return
+		}
+		mask := rs.haveMask
+		peers := n.orderedPeersLocked(-1, 2)
+		n.mu.Unlock()
+
+		for _, w := range peers {
+			go n.sendPull(w, root, mask)
+		}
+	}
+}
+
+func (n *Node) onPullChunks(pc *PeerConn, root [32]byte, peerMask uint32) {
+	if n.Cfg.IsByzantine {
+		return
+	}
+	n.mu.Lock()
+	rs, ok := n.verifiedRoots[root]
+	if !ok || rs.repairSent >= MaxRepairPerRoot {
+		n.mu.Unlock()
+		return
+	}
+	var toSend []*ChunkFrame
+	sent := 0
+	for j := 0; j < qcrypto.TotalShards && sent < RepairReplyCap; j++ {
+		if rs.shards[j] != nil && (peerMask&(1<<j)) == 0 {
+			if rs.repairSent >= MaxRepairPerRoot {
+				break
+			}
+			rs.repairSent++
+			sent++
+			tree, err := qcrypto.BuildTreeCached(rs.shards[:], rs.leafHashes, rs.hasLeaf)
+			var prf [qcrypto.ProofDepth][32]byte
+			if err == nil {
+				prf = tree.Proof(j)
+			}
+			toSend = append(toSend, &ChunkFrame{
+				Root:     root,
+				ChunkIdx: uint8(j),
+				H:        0,
+				Hdr:      rs.hdr,
+				Proof:    prf,
+				Payload:  rs.shards[j],
+			})
+		}
+	}
+	n.mu.Unlock()
+	for _, f := range toSend {
+		go n.sendChunk(pc, f, true)
+	}
+}
+
+func (n *Node) sendChunk(w *PeerConn, f *ChunkFrame, isRepair bool) {
+	if n.Cfg.EnableHaveCancel {
+		w.mu.Lock()
+		already := (w.peerHave[f.Root] & (1 << f.ChunkIdx)) != 0
+		w.mu.Unlock()
+		if already {
+			return
+		}
+	}
+	sendHdr := true
+	if n.Cfg.EnableAmortize {
+		w.mu.Lock()
+		if w.sentHeader[f.Root] {
+			sendHdr = false
+		} else {
+			w.sentHeader[f.Root] = true
+		}
+		w.mu.Unlock()
+	}
+	st, err := w.Conn.OpenUniStreamSync(n.ctx)
+	if err != nil {
+		return
+	}
+	defer st.Close()
+	buf := encodeChunkFrame(f, sendHdr)
+	if _, err := st.Write(buf); err != nil {
+		return
+	}
+	wirePayload := uint64(qcrypto.ChunkSize + MetaWireBytes)
+	if isRepair {
+		n.Metrics.PullBytes.Add(wirePayload)
+	} else {
+		n.Metrics.PushBytes.Add(wirePayload)
+	}
+	if sendHdr {
+		n.Metrics.HeaderBytes.Add(HeaderWireBytes)
+	}
+}
+
+func (n *Node) sendPull(w *PeerConn, root [32]byte, mask uint32) {
+	st, err := w.Conn.OpenUniStreamSync(n.ctx)
+	if err != nil {
+		return
+	}
+	defer st.Close()
+	var buf [37]byte
+	buf[0] = FramePull
+	copy(buf[1:33], root[:])
+	binary.BigEndian.PutUint32(buf[33:37], mask)
+	_, _ = st.Write(buf[:])
+	n.Metrics.ControlBytes.Add(41)
+}
+
+func (n *Node) sendHave(w *PeerConn, root [32]byte, mask uint32) {
+	st, err := w.Conn.OpenUniStreamSync(n.ctx)
+	if err != nil {
+		return
+	}
+	defer st.Close()
+	var buf [37]byte
+	buf[0] = FrameHave
+	copy(buf[1:33], root[:])
+	binary.BigEndian.PutUint32(buf[33:37], mask)
+	_, _ = st.Write(buf[:])
+	n.Metrics.ControlBytes.Add(37)
+}
+
+func (n *Node) sendBeacon(w *PeerConn, slot uint64, bucket uint32) {
+	st, err := w.Conn.OpenUniStreamSync(n.ctx)
+	if err != nil {
+		return
+	}
+	defer st.Close()
+	var buf [13]byte
+	buf[0] = FrameBeacon
+	binary.BigEndian.PutUint64(buf[1:9], slot)
+	binary.BigEndian.PutUint32(buf[9:13], bucket)
+	_, _ = st.Write(buf[:])
+	n.Metrics.ControlBytes.Add(13)
+}
+
+func (n *Node) currentFanoutLocked() int {
+	if n.Cfg.IsDC {
+		return n.Cfg.FanoutDC
+	}
+	if n.Cfg.EnableAdaptiveFan && len(n.activeRoots) <= 2 {
+		return 2
+	}
+	return n.Cfg.FanoutHome
+}
+
+func (n *Node) selectChildrenLocked(excludeID int, sent map[int]bool, root [32]byte, idx uint8, count int) []*PeerConn {
+	var cands []*PeerConn
+	for _, p := range n.peers {
+		if p.ID == excludeID || sent[p.ID] {
+			continue
+		}
+		if n.Cfg.EnableHaveCancel {
+			p.mu.Lock()
+			has := (p.peerHave[root] & (1 << idx)) != 0
+			p.mu.Unlock()
+			if has {
+				continue
+			}
+		}
+		cands = append(cands, p)
+	}
+	n.sortPeersPerigee(cands)
+	if len(cands) <= count {
+		return cands
+	}
+	offset := int(idx) % len(cands)
+	out := make([]*PeerConn, 0, count)
+	for i := 0; i < count; i++ {
+		out = append(out, cands[(offset+i)%len(cands)])
+	}
+	return out
+}
+
+func (n *Node) orderedPeersLocked(excludeID, limit int) []*PeerConn {
+	var list []*PeerConn
+	for _, p := range n.peers {
+		if p.ID != excludeID {
+			list = append(list, p)
+		}
+	}
+	n.sortPeersPerigee(list)
+	if limit > 0 && len(list) > limit {
+		return list[:limit]
+	}
+	return list
+}
+
+func (n *Node) sortPeersPerigee(list []*PeerConn) {
+	if !n.Cfg.EnablePerigee {
+		sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
+		return
+	}
+	score := func(p *PeerConn) int64 {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if len(p.rttSamples) == 0 {
+			return 50000
+		}
+		cp := append([]int64(nil), p.rttSamples...)
+		sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
+		return cp[len(cp)/4]
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].IsDC != list[j].IsDC {
+			return list[i].IsDC
+		}
+		return score(list[i]) < score(list[j])
+	})
+}
+
+func (n *Node) reserveRootSlotLocked(slot uint64, aggID uint32) bool {
+	if n.rootCnt[slot] == nil {
+		n.rootCnt[slot] = make(map[uint32]int)
+	}
+	if n.inflightAggCnt[slot] == nil {
+		n.inflightAggCnt[slot] = make(map[uint32]int)
+	}
+	if n.rootCnt[slot][aggID]+n.inflightAggCnt[slot][aggID] >= RMaxPerAggSlot {
+		return false
+	}
+	n.inflightAggCnt[slot][aggID]++
+	return true
+}
+
+func (n *Node) releaseRootSlotLocked(slot uint64, aggID uint32, commit bool) {
+	if n.inflightAggCnt[slot] != nil && n.inflightAggCnt[slot][aggID] > 0 {
+		n.inflightAggCnt[slot][aggID]--
+	}
+	if commit {
+		if n.rootCnt[slot] == nil {
+			n.rootCnt[slot] = make(map[uint32]int)
+		}
+		n.rootCnt[slot][aggID]++
+	}
+}
+
+func (n *Node) isSlotBannedLocked(slot uint64, aggID uint32) bool {
+	return n.slotBannedAgg[slot] != nil && n.slotBannedAgg[slot][aggID]
+}
+
+func (n *Node) banAndPurge(root [32]byte, slot uint64, aggID uint32) {
+	n.mu.Lock()
+	n.rejectedRoots[root] = true
+	if n.slotBannedAgg[slot] == nil {
+		n.slotBannedAgg[slot] = make(map[uint32]bool)
+	}
+	n.slotBannedAgg[slot][aggID] = true
+	delete(n.verifiedRoots, root)
+	delete(n.activeRoots, root)
+	n.mu.Unlock()
+}
+
+func (n *Node) bufferOrphanLocked(peerID int, f *ChunkFrame) {
+	now := time.Now()
+	cur := n.orphans[peerID]
+	kept := cur[:0]
+	for _, e := range cur {
+		if e.expires.After(now) {
+			kept = append(kept, e)
+		}
+	}
+	if len(kept) >= OrphanMaxPerPeer {
+		kept = kept[1:]
+	}
+	kept = append(kept, orphanEntry{frame: f, expires: now.Add(OrphanTTL)})
+	n.orphans[peerID] = kept
+}
+
+func (n *Node) popOrphansLocked(root [32]byte) []pendingItem {
+	now := time.Now()
+	var out []pendingItem
+	for pid, list := range n.orphans {
+		kept := list[:0]
+		pc := n.peers[pid]
+		for _, e := range list {
+			if e.expires.Before(now) {
+				continue
+			}
+			if e.frame.Root == root && pc != nil {
+				out = append(out, pendingItem{peer: pc, frame: e.frame})
+			} else {
+				kept = append(kept, e)
+			}
+		}
+		n.orphans[pid] = kept
+	}
+	return out
+}
+
+func (n *Node) recordDecode(root [32]byte, slot uint64, lat time.Duration, hFirst uint8, pulls int) {
+	n.Metrics.mu.Lock()
+	n.Metrics.Decodes = append(n.Metrics.Decodes, DecodeRecord{
+		RootHex:  fmt.Sprintf("%x", root[:8]),
+		Slot:     slot,
+		Latency:  float64(lat.Microseconds()) / 1000.0,
+		HFirst:   hFirst,
+		ViaPulls: pulls,
+	})
+	n.Metrics.mu.Unlock()
+}
+
+func (n *Node) DumpMetrics() error {
+	if n.Cfg.MetricsPath == "" {
+		return nil
+	}
+	f, err := os.Create(n.Cfg.MetricsPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	w := csv.NewWriter(f)
+	defer w.Flush()
+	_ = w.Write([]string{
+		"node_id", "is_dc", "is_byz", "push_bytes", "pull_bytes", "header_bytes",
+		"control_bytes", "verifies", "dropped", "stark_verifies", "stark_dropped",
+		"h0", "h1", "h2", "h3", "h4", "h5", "h6", "decodes", "p_lat_ms_csv",
+	})
+	n.Metrics.mu.Lock()
+	var lats string
+	for i, d := range n.Metrics.Decodes {
+		if i > 0 {
+			lats += ";"
+		}
+		lats += fmt.Sprintf("%.2f", d.Latency)
+	}
+	decCnt := len(n.Metrics.Decodes)
+	n.Metrics.mu.Unlock()
+	return w.Write([]string{
+		fmt.Sprintf("%d", n.Cfg.NodeID),
+		fmt.Sprintf("%t", n.Cfg.IsDC),
+		fmt.Sprintf("%t", n.Cfg.IsByzantine),
+		fmt.Sprintf("%d", n.Metrics.PushBytes.Load()),
+		fmt.Sprintf("%d", n.Metrics.PullBytes.Load()),
+		fmt.Sprintf("%d", n.Metrics.HeaderBytes.Load()),
+		fmt.Sprintf("%d", n.Metrics.ControlBytes.Load()),
+		fmt.Sprintf("%d", n.Metrics.Verifies.Load()),
+		fmt.Sprintf("%d", n.Metrics.Dropped.Load()),
+		fmt.Sprintf("%d", n.Metrics.StarkVerifies.Load()),
+		fmt.Sprintf("%d", n.Metrics.StarkDropped.Load()),
+		fmt.Sprintf("%d", n.Metrics.ByH[0].Load()),
+		fmt.Sprintf("%d", n.Metrics.ByH[1].Load()),
+		fmt.Sprintf("%d", n.Metrics.ByH[2].Load()),
+		fmt.Sprintf("%d", n.Metrics.ByH[3].Load()),
+		fmt.Sprintf("%d", n.Metrics.ByH[4].Load()),
+		fmt.Sprintf("%d", n.Metrics.ByH[5].Load()),
+		fmt.Sprintf("%d", n.Metrics.ByH[6].Load()),
+		fmt.Sprintf("%d", decCnt),
+		lats,
+	})
+}
+
+func encodeChunkFrame(f *ChunkFrame, includeHdr bool) []byte {
+	base := 1 + 32 + 1 + 1 + 1 + qcrypto.ProofDepth*32 + 4 + len(f.Payload)
+	if includeHdr {
+		base += HeaderWireBytes
+	}
+	out := make([]byte, 0, base)
+	out = append(out, FrameChunk)
+	out = append(out, f.Root[:]...)
+	out = append(out, f.ChunkIdx, f.H)
+	if includeHdr {
+		out = append(out, 1)
+		var hb [49]byte
+		binary.BigEndian.PutUint64(hb[0:8], f.Hdr.Slot)
+		binary.BigEndian.PutUint32(hb[8:12], f.Hdr.CommitteeID)
+		binary.BigEndian.PutUint32(hb[12:16], f.Hdr.AggID)
+		copy(hb[16:48], f.Hdr.Root[:])
+		hb[48] = f.Hdr.SigValid
+		out = append(out, hb[:]...)
+		out = append(out, f.Hdr.SigBlob[:]...)
+	} else {
+		out = append(out, 0)
+	}
+	for i := 0; i < qcrypto.ProofDepth; i++ {
+		out = append(out, f.Proof[i][:]...)
+	}
+	var lbuf [4]byte
+	binary.BigEndian.PutUint32(lbuf[:], uint32(len(f.Payload)))
+	out = append(out, lbuf[:]...)
+	out = append(out, f.Payload...)
+	return out
+}
+
+func readChunkFrame(r io.Reader) (*ChunkFrame, error) {
+	f := &ChunkFrame{}
+	if _, err := io.ReadFull(r, f.Root[:]); err != nil {
+		return nil, err
+	}
+	var meta [3]byte
+	if _, err := io.ReadFull(r, meta[:]); err != nil {
+		return nil, err
+	}
+	f.ChunkIdx, f.H, f.HasHdr = meta[0], meta[1], meta[2] == 1
+	if f.HasHdr {
+		var hb [49]byte
+		if _, err := io.ReadFull(r, hb[:]); err != nil {
+			return nil, err
+		}
+		f.Hdr.Slot = binary.BigEndian.Uint64(hb[0:8])
+		f.Hdr.CommitteeID = binary.BigEndian.Uint32(hb[8:12])
+		f.Hdr.AggID = binary.BigEndian.Uint32(hb[12:16])
+		copy(f.Hdr.Root[:], hb[16:48])
+		f.Hdr.SigValid = hb[48]
+		if _, err := io.ReadFull(r, f.Hdr.SigBlob[:]); err != nil {
+			return nil, err
+		}
+	}
+	for i := 0; i < qcrypto.ProofDepth; i++ {
+		if _, err := io.ReadFull(r, f.Proof[i][:]); err != nil {
+			return nil, err
+		}
+	}
+	var sz uint32
+	if err := binary.Read(r, binary.BigEndian, &sz); err != nil {
+		return nil, err
+	}
+	if sz > qcrypto.ChunkSize*2 {
+		return nil, io.ErrShortBuffer
+	}
+	f.Payload = make([]byte, sz)
+	if _, err := io.ReadFull(r, f.Payload); err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+func burnCPU(d time.Duration, busy bool) {
+	if !busy {
+		time.Sleep(d)
+		return
+	}
+	end := time.Now().Add(d)
+	var acc uint64 = 1
+	for time.Now().Before(end) {
+		acc = acc*6364136223846793005 + 1
+	}
+	_ = acc
+}
