@@ -19,19 +19,19 @@ build: bin/qcastd bin/bench_crypto bin/ossl_quic_bench bin/ngtcp2_newtoken_bench
 
 bin/qcastd: cmd/qcastd/main.go internal/crypto/rs_merkle.go internal/netwrap/shadow_conn.go internal/relay/qcast.go internal/relay/seacast.go
 	mkdir -p bin results
-	CGO_ENABLED=1 go build -o bin/qcastd ./cmd/qcastd
+	CGO_ENABLED=1 go build -o $@ ./cmd/qcastd
 
 bin/bench_crypto: c/bench_crypto.c
 	mkdir -p bin results
-	gcc $(CFLAGS) c/bench_crypto.c -o bin/bench_crypto$(LDFLAGS) -lcrypto -lblst -lm
+	gcc $(CFLAGS) c/bench_crypto.c -o $@ $(LDFLAGS) -lcrypto -lblst -lm
 
 bin/ossl_quic_bench: c/ossl_quic_bench.c
 	mkdir -p bin results
-	gcc $(CFLAGS) c/ossl_quic_bench.c -o bin/ossl_quic_bench$(LDFLAGS) -lssl -lcrypto -lpthread
+	gcc $(CFLAGS) c/ossl_quic_bench.c -o $@ $(LDFLAGS) -lssl -lcrypto -lpthread
 
 bin/ngtcp2_newtoken_bench: c/ngtcp2_newtoken_bench.c
 	mkdir -p bin results
-	gcc $(CFLAGS) c/ngtcp2_newtoken_bench.c -o bin/ngtcp2_newtoken_bench$(LDFLAGS) -lngtcp2 -lngtcp2_crypto_ossl -lssl -lcrypto
+	gcc $(CFLAGS) c/ngtcp2_newtoken_bench.c -o $@ $(LDFLAGS) -lngtcp2 -lngtcp2_crypto_ossl -lssl -lcrypto
 
 formal:
 	mkdir -p results
