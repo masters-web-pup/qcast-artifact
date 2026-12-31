@@ -112,8 +112,8 @@ func main() {
 
 	tlsCfg := selfSignedTLS()
 	qCfg := &quic.Config{
-		MaxIdleTimeout:        30 * time.Second,
-		MaxIncomingUniStreams: 4096,
+		MaxIdleTimeout:          30 * time.Second,
+		MaxIncomingUniStreams:   4096,
 		DisablePathMTUDiscovery: true,
 	}
 	ln, err := tr.Listen(tlsCfg, qCfg)
@@ -246,6 +246,11 @@ func runSybilFlood(ctx context.Context, tr *quic.Transport, tlsCfg *tls.Config, 
 	payload := make([]byte, qcrypto.ChunkSize)
 	for s := 0; s < slots; s++ {
 		for r := 0; r < reconnects; r++ {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
 			for _, addr := range targets {
 				raddr, err := net.ResolveUDPAddr("udp4", addr)
 				if err != nil {
@@ -265,29 +270,19 @@ func runSybilFlood(ctx context.Context, tr *quic.Transport, tlsCfg *tls.Config, 
 					f := &relay.ChunkFrame{
 						Root:     root,
 						ChunkIdx: 0,
-						H:        6,
+						H:        relay.MaxH,
 						HasHdr:   true,
 						Hdr: relay.Header{
 							Slot:        uint64(s + 1),
 							CommitteeID: 1,
 							AggID:       1,
 							Root:        root,
+							EmitUnixNs:  time.Now().UnixNano(),
 							SigValid:    0,
 						},
 						Payload: payload,
 					}
-					var buf []byte
-					buf = append(buf, relay.FrameChunk)
-					buf = append(buf, f.Root[:]...)
-					buf = append(buf, f.ChunkIdx, f.H, 1)
-					var hb [49]byte
-					hb[48] = 0
-					buf = append(buf, hb[:]...)
-					buf = append(buf, f.Hdr.SigBlob[:]...)
-					buf = append(buf, make([]byte, qcrypto.ProofDepth*32)...)
-					buf = append(buf, 0, 0, 0x40, 0)
-					buf = append(buf, payload...)
-					_, _ = st.Write(buf)
+					_, _ = st.Write(relay.EncodeChunkFrame(f, true))
 					_ = st.Close()
 				}
 				_ = conn.CloseWithError(0, "reconnect")
