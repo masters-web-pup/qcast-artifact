@@ -20,6 +20,44 @@ def link_owd(r1, r2, rng):
     base = INTRA[r1] if r1 == r2 else INTER[(r1, r2)]
     return max(5.0, (base * 0.5) * rng.uniform(0.88, 1.12))
 
+def build_graph(n_nodes, n_dc, regions, asymmetric, perigee, rng):
+    adj = [set() for _ in range(n_nodes)]
+    dc_ids = list(range(n_dc))
+    home_ids = list(range(n_dc, n_nodes))
+
+    def pick_from(u, pool, need):
+        if need <= 0 or not pool:
+            return
+        if perigee:
+            same = [v for v in pool if regions[v] == regions[u]]
+            other = [v for v in pool if regions[v] != regions[u]]
+            k_same = min(len(same), int(round(need * 0.8)))
+            chosen = rng.sample(same, k_same) + rng.sample(other, min(len(other), need - k_same))
+        else:
+            chosen = rng.sample(pool, min(len(pool), need))
+        for v in chosen:
+            adj[u].add(v)
+            adj[v].add(u)
+
+    if asymmetric:
+        for u in home_ids:
+            pick_from(u, [d for d in dc_ids if d not in adj[u]], 2)
+        for u in home_ids:
+            need = 8 - len(adj[u])
+            pick_from(u, [v for v in home_ids if v != u and v not in adj[u]], need)
+        for u in dc_ids:
+            need = 16 - len(adj[u])
+            pick_from(u, [v for v in dc_ids if v != u and v not in adj[u]], need)
+    else:
+        for u in range(n_nodes):
+            need = 8 - len(adj[u])
+            pick_from(u, [v for v in range(n_nodes) if v != u and v not in adj[u]], need)
+
+    if len(adj[0]) < 16 and asymmetric:
+        pick_from(0, [v for v in range(1, n_nodes) if v not in adj[0]], 16 - len(adj[0]))
+
+    return [sorted(s) for s in adj]
+
 def simulate_once(
     n_nodes, seed, protocol, proofs, home_up_mbps,
     byz_frac=0.0, churn_frac=0.10, asymmetric=True,
@@ -34,24 +72,8 @@ def simulate_once(
     byz = set(rng.sample(range(1, n_nodes), int((n_nodes - 1) * byz_frac))) if byz_frac > 0 else set()
     churn = set(rng.sample(range(1, n_nodes), int((n_nodes - 1) * churn_frac))) if churn_frac > 0 else set()
 
-    adj = [[] for _ in range(n_nodes)]
-    for u in range(n_nodes):
-        deg = (16 if is_dc[u] else 8) if asymmetric else 8
-        cands = []
-        if asymmetric and not is_dc[u]:
-            dcs = rng.sample(range(n_dc), min(2, n_dc))
-            cands.extend(dcs)
-        pool = [v for v in range(n_nodes) if v != u and v not in cands]
-        if perigee:
-            same = [v for v in pool if regions[v] == regions[u]]
-            other = [v for v in pool if regions[v] != regions[u]]
-            need = deg - len(cands)
-            k_same = min(len(same), int(round(need * 0.8)))
-            cands.extend(rng.sample(same, k_same))
-            cands.extend(rng.sample(other, min(len(other), need - k_same)))
-        else:
-            cands.extend(rng.sample(pool, min(len(pool), deg - len(cands))))
-        adj[u] = cands
+    use_asym = asymmetric and protocol in ("qcast", "seacast", "ethp2p")
+    adj = build_graph(n_nodes, n_dc, regions, use_asym, perigee, rng)
 
     leaf_delay = 140.0 if perigee else 440.0
     if not include_leaf:
@@ -59,7 +81,7 @@ def simulate_once(
 
     k_req = 16 if protocol in ("qcast", "ethp2p") else (17 if protocol == "seacast" else (64 if protocol == "woof" else 1))
     n_tot = 20 if protocol in ("qcast", "ethp2p") else (34 if protocol == "seacast" else (64 if protocol == "woof" else 1))
-    chunk_bytes = (16576 if protocol == "qcast" else (15424 if protocol == "seacast" else (4288 if protocol == "woof" else 262144)))
+    chunk_bytes = 16576 if protocol in ("qcast", "ethp2p") else (15424 if protocol == "seacast" else (4288 if protocol == "woof" else 262144))
     if not amortize and protocol == "qcast":
         chunk_bytes = 19676
 
@@ -73,67 +95,142 @@ def simulate_once(
         have = [set() for _ in range(n_nodes)]
         dec_at = [None] * n_nodes
         sent_hdr = [set() for _ in range(n_nodes)]
+        requested_full = [False] * n_nodes
         dec_at[0] = wave_off + leaf_delay
         have[0] = set(range(n_tot))
 
-        init_peers = adj[0][:8] if len(adj[0]) >= 8 else adj[0]
-        for j in range(n_tot):
-            for s in range(min(2, len(init_peers))):
-                w = init_peers[(j + s) % len(init_peers)]
+        init_peers = adj[0]
+        if protocol in ("gossipsub", "gossipsub_v2"):
+            for w in init_peers[:8]:
                 bw = 1000.0 if is_dc[0] else home_up_mbps
-                b_send = chunk_bytes + (3100 if (amortize and w not in sent_hdr[0]) else 0)
-                sent_hdr[0].add(w)
-                ser = (b_send * 8.0) / (bw * 1e3)
-                start = max(wave_off + leaf_delay, tx_free[0])
-                tx_free[0] = start + ser
-                egress_bytes[0] += b_send
-                arr = tx_free[0] + link_owd(regions[0], regions[w], rng)
-                heapq.heappush(pq, (arr, w, j, 5))
+                owd = link_owd(regions[0], regions[w], rng)
+                if protocol == "gossipsub":
+                    ser = (chunk_bytes * 8.0) / (bw * 1e3)
+                    start = max(wave_off + leaf_delay, tx_free[0])
+                    tx_free[0] = start + ser
+                    egress_bytes[0] += chunk_bytes
+                    heapq.heappush(pq, (tx_free[0] + owd, w, 0, 0, 6))
+                else:
+                    heapq.heappush(pq, (wave_off + leaf_delay + owd, w, 0, 0, -1))
+        else:
+            for j in range(n_tot):
+                for s in range(min(4, len(init_peers))):
+                    w = init_peers[(j + s) % len(init_peers)]
+                    bw = 1000.0 if is_dc[0] else home_up_mbps
+                    b_send = chunk_bytes + (3100 if (amortize and protocol == "qcast" and w not in sent_hdr[0]) else 0)
+                    sent_hdr[0].add(w)
+                    ser = (b_send * 8.0) / (bw * 1e3)
+                    start = max(wave_off + leaf_delay, tx_free[0])
+                    tx_free[0] = start + ser
+                    egress_bytes[0] += b_send
+                    arr = tx_free[0] + link_owd(regions[0], regions[w], rng)
+                    heapq.heappush(pq, (arr, w, 0, j, 6))
 
         while pq:
-            t, u, j, h = heapq.heappop(pq)
+            t, u, src, j, h = heapq.heappop(pq)
+            if protocol == "gossipsub_v2" and h == -1:
+                if dec_at[u] is not None or requested_full[u]:
+                    continue
+                requested_full[u] = True
+                if src in byz:
+                    continue
+                bw = 1000.0 if is_dc[src] else home_up_mbps
+                owd = link_owd(regions[src], regions[u], rng)
+                ser = (chunk_bytes * 8.0) / (bw * 1e3)
+                start = max(t + owd, tx_free[src])
+                tx_free[src] = start + ser
+                egress_bytes[src] += chunk_bytes
+                heapq.heappush(pq, (tx_free[src] + owd, u, src, 0, 1))
+                continue
+
             if j in have[u]:
                 continue
             have[u].add(j)
             if dec_at[u] is None and len(have[u]) >= k_req:
-                reenc_ms = 0.2135 if reencode else 0.0
+                reenc_ms = 0.1623 if (reencode and protocol == "qcast") else 0.0
                 dec_at[u] = t + reenc_ms
             if u in byz:
                 continue
+
+            if protocol == "gossipsub":
+                cands = [w for w in adj[u] if w != src]
+                bw = 1000.0 if is_dc[u] else home_up_mbps
+                for w in cands[:8]:
+                    ser = (chunk_bytes * 8.0) / (bw * 1e3)
+                    start = max(t, tx_free[u])
+                    tx_free[u] = start + ser
+                    egress_bytes[u] += chunk_bytes
+                    heapq.heappush(pq, (tx_free[u] + link_owd(regions[u], regions[w], rng), w, u, 0, 1))
+                continue
+
+            if protocol == "gossipsub_v2":
+                cands = [w for w in adj[u] if w != src]
+                for w in cands[:8]:
+                    heapq.heappush(pq, (t + link_owd(regions[u], regions[w], rng), w, u, 0, -1))
+                continue
+
             can_fwd = (cut_through and h >= 2) or (not cut_through and len(have[u]) == k_req)
             if not can_fwd:
                 continue
-            fan = (4 if is_dc[u] else 1) if protocol == "qcast" else (6 if (protocol == "seacast" and is_dc[u]) else (2 if protocol == "seacast" else (8 if protocol == "gossipsub" else 2)))
-            extra_rtt = 100.0 if protocol in ("gossipsub_v2", "woof") else 0.0
+
+            if protocol == "qcast":
+                fan = 4 if is_dc[u] else 1
+            elif protocol == "seacast":
+                fan = 6 if is_dc[u] else 2
+            elif protocol == "ethp2p":
+                fan = 4 if is_dc[u] else 2
+            else:
+                fan = 4 if is_dc[u] else 2
+
+            extra_rtt = 90.0 if protocol == "woof" else (40.0 if protocol == "ethp2p" else 0.0)
             if not warm_pool and u in churn:
                 extra_rtt += 100.0
             bw = 1000.0 if is_dc[u] else home_up_mbps
+            cands = [w for w in adj[u] if w != src]
+            if not cands:
+                continue
             items = [j] if cut_through else list(have[u])
             for cj in items:
-                targets = adj[u][:fan]
+                off = (u * 7 + cj * 3) % len(cands)
+                targets = [cands[(off + i) % len(cands)] for i in range(min(fan, len(cands)))]
                 for w in targets:
-                    b_send = chunk_bytes + (3100 if (amortize and w not in sent_hdr[u]) else 0)
+                    b_send = chunk_bytes + (3100 if (amortize and protocol == "qcast" and w not in sent_hdr[u]) else 0)
                     sent_hdr[u].add(w)
                     ser = (b_send * 8.0) / (bw * 1e3)
                     start = max(t, tx_free[u])
                     tx_free[u] = start + ser
                     egress_bytes[u] += b_send
                     arr = tx_free[u] + extra_rtt + link_owd(regions[u], regions[w], rng)
-                    heapq.heappush(pq, (arr, w, cj, h - 1))
+                    heapq.heappush(pq, (arr, w, u, cj, h - 1))
 
-        if pull_repair and protocol == "qcast":
+        if pull_repair and protocol in ("qcast", "seacast", "ethp2p", "woof"):
             rep_base = (250.0 + 120.0 * max(0, proofs - 1)) if adaptive_repair else 150.0
-            for u in range(1, n_nodes):
-                if u in byz:
-                    continue
-                if dec_at[u] is None:
+            if protocol == "seacast":
+                rep_base = 120.0
+            for rnd in range(4):
+                progressed = False
+                for u in range(1, n_nodes):
+                    if u in byz or dec_at[u] is not None:
+                        continue
                     honest_nbrs = [v for v in adj[u] if v not in byz and dec_at[v] is not None]
                     if honest_nbrs:
-                        best_t = min(dec_at[v] for v in honest_nbrs)
-                        dec_at[u] = max(best_t, wave_off + leaf_delay + rep_base) + 2.0 * link_owd(regions[u], regions[honest_nbrs[0]], rng)
-                        egress_bytes[honest_nbrs[0]] += (k_req - len(have[u])) * chunk_bytes
-                elif not adaptive_repair and proofs > 1:
-                    egress_bytes[u] += int(0.61 * n_tot * chunk_bytes)
+                        honest_nbrs.sort(key=lambda v: dec_at[v])
+                        v = honest_nbrs[0]
+                        miss_k = max(1, k_req - len(have[u]))
+                        bw = 1000.0 if is_dc[v] else home_up_mbps
+                        ser = (miss_k * chunk_bytes * 8.0) / (bw * 1e3)
+                        owd = link_owd(regions[u], regions[v], rng)
+                        t_rep = max(dec_at[v], wave_off + leaf_delay + rep_base + rnd * 100.0) + 2.0 * owd + ser
+                        dec_at[u] = t_rep
+                        have[u] = set(range(n_tot))
+                        egress_bytes[v] += miss_k * chunk_bytes
+                        progressed = True
+                if not progressed:
+                    break
+            if protocol == "qcast" and not adaptive_repair and proofs > 1:
+                for u in range(n_dc, n_nodes):
+                    if u not in byz:
+                        egress_bytes[u] += int(0.61 * n_tot * chunk_bytes)
 
         for u in range(1, n_nodes):
             if u in byz:
