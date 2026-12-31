@@ -51,13 +51,13 @@ jobs:
       - name: Build binaries
         run: |
           go mod tidy
-          make build OPENSSL_PREFIX=$DEPS_DIR/openssl NGTCP2_PREFIX=$DEPS_DIR/ngtcp2 BLST_PREFIX=$DEPS_DIR/blst
+          make build DEPS_DIR=$DEPS_DIR
       - name: Run TLC formal verification
-        run: make formal TLC_JAR=$DEPS_DIR/tla2tools.jar | tee results/tlc_report.txt
+        run: make formal DEPS_DIR=$DEPS_DIR | tee results/tlc_report.txt
       - name: Run crypto, Go Merkle, WAN simulator, and upstream SEACAST check
         run: |
-          make bench-crypto OPENSSL_PREFIX=$DEPS_DIR/openssl NGTCP2_PREFIX=$DEPS_DIR/ngtcp2 BLST_PREFIX=$DEPS_DIR/blst
-          make bench-merkle
+          make bench-crypto DEPS_DIR=$DEPS_DIR
+          make bench-merkle DEPS_DIR=$DEPS_DIR
           python3 sim/wan_sim.py --out results/wan_sim_1000.csv --adv-out results/adv_stress_1000.csv --nodes 1000 --seeds 10
           make seacast-upstream || true
       - uses: actions/upload-artifact@v4
@@ -68,6 +68,18 @@ jobs:
   netem_quic:
     runs-on: ubuntu-24.04
     needs: formal_micro_sim
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - loss: "0"
+            run_dos: "1"
+          - loss: "1"
+            run_dos: "0"
+          - loss: "2"
+            run_dos: "0"
+          - loss: "5"
+            run_dos: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -86,18 +98,17 @@ jobs:
             /home/runner/qcast-deps/blst
             /home/runner/qcast-deps/tla2tools.jar
           key: qcast-crypto-v3-openssl357-${{ runner.os }}
-      - name: Ensure crypto deps and build
+      - name: Ensure crypto deps and build QUIC harnesses
         run: |
           bash scripts/setup_deps.sh crypto
-          go mod tidy
-          make build OPENSSL_PREFIX=$DEPS_DIR/openssl NGTCP2_PREFIX=$DEPS_DIR/ngtcp2 BLST_PREFIX=$DEPS_DIR/blst
-      - name: Run OpenSSL 3.5.7 + ngtcp2 NEW_TOKEN + Wire-DoS tc netem suite
+          make bin/ossl_quic_bench bin/ngtcp2_newtoken_bench DEPS_DIR=$DEPS_DIR
+      - name: Run OpenSSL 3.5.7 + ngtcp2 NEW_TOKEN tc netem suite
         run: |
           TRIALS="${{ github.event.inputs.netem_trials || '1000' }}"
-          bash scripts/run_netem_quic.sh results/netem "$TRIALS"
+          bash scripts/run_netem_quic.sh results/netem "$TRIALS" "${{ matrix.loss }}" "${{ matrix.run_dos }}"
       - uses: actions/upload-artifact@v4
         with:
-          name: netem_quic_results
+          name: netem_quic_loss_${{ matrix.loss }}
           path: results/netem/
 
   shadow_build_cache:
@@ -224,8 +235,8 @@ jobs:
       - name: Download netem QUIC results
         uses: actions/download-artifact@v4
         with:
-          name: netem_quic_results
-          path: results/netem/
+          pattern: netem_quic_loss_*
+          path: results/netem_raw/
         continue-on-error: true
       - name: Download all Shadow scenarios
         uses: actions/download-artifact@v4
@@ -233,9 +244,13 @@ jobs:
           pattern: shadow_*
           path: results/shadow_raw/
         continue-on-error: true
-      - name: Organize Shadow outputs and generate LaTeX + figures
+      - name: Organize outputs and generate LaTeX + figures
         run: |
-          mkdir -p results/shadow results/paper_out
+          mkdir -p results/shadow results/netem results/paper_out
+          for d in results/netem_raw/netem_quic_loss_*; do
+            [ -d "$d" ] || continue
+            cp -f "$d"/*.csv "$d"/*.log results/netem/ 2>/dev/null || true
+          done
           for d in results/shadow_raw/shadow_*; do
             [ -d "$d" ] || continue
             name=$(basename "$d" | sed 's/^shadow_//')
