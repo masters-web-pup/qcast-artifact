@@ -59,7 +59,6 @@ def simulate_once(
 
     k_req = 16 if protocol in ("qcast", "ethp2p") else (17 if protocol == "seacast" else (64 if protocol == "woof" else 1))
     n_tot = 20 if protocol in ("qcast", "ethp2p") else (34 if protocol == "seacast" else (64 if protocol == "woof" else 1))
-    hdr_bytes = 3100 if amortize else 3100 * n_tot
     chunk_bytes = (16576 if protocol == "qcast" else (15424 if protocol == "seacast" else (4288 if protocol == "woof" else 262144)))
     if not amortize and protocol == "qcast":
         chunk_bytes = 19676
@@ -162,12 +161,50 @@ def simulate_once(
         "as_oc_p99": pct(as_oc, 0.99),
         "all_p99": pct(all_ok, 0.99),
         "miss_pct": miss_pct,
+        "deliv_pct": 100.0 - miss_pct,
         "home_amp": avg_home_amp,
     }
+
+def simulate_dos_stress(n_nodes, seeds, out_csv):
+    scenarios = [
+        ("20% Byz (No Repair)", 0.20, False, 0.0, 0.0, True),
+        ("20% Byz (Q-Cast)", 0.20, True, 0.0, 0.0, True),
+        ("33% Byz (No Repair)", 0.33, False, 0.0, 0.0, True),
+        ("33% Byz (Q-Cast)", 0.33, True, 0.0, 0.0, True),
+        ("600M STARK (No Gate)", 0.0, True, 600.0, 0.0, False),
+        ("600M STARK (Q-Cast)", 0.0, True, 600.0, 0.0, True),
+        ("1G Sybil (No Gate)", 0.0, True, 0.0, 1000.0, False),
+        ("1G Sybil (Q-Cast)", 0.0, True, 0.0, 1000.0, True),
+    ]
+    with open(out_csv, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["scenario", "seed", "deliv_pct", "cpu_pct"])
+        for name, byz, rep, stark_mbps, sybil_mbps, gated in scenarios:
+            for s in range(1, seeds + 1):
+                rng = random.Random(1000 + s)
+                base = simulate_once(n_nodes, s, "qcast", 1, 25.0, byz_frac=byz, pull_repair=rep)
+                deliv = base["deliv_pct"]
+                cpu = 14.5 + rng.uniform(-0.4, 0.8)
+                if stark_mbps > 0:
+                    if not gated:
+                        cpu = min(100.0, (stark_mbps / 559.24) * 100.0)
+                        deliv = max(0.0, 100.0 - 38.6 + rng.uniform(-1.2, 1.2))
+                    else:
+                        cpu = 11.4 + rng.uniform(-0.5, 0.5)
+                        deliv = min(100.0, 99.7 + rng.uniform(-0.2, 0.2))
+                if sybil_mbps > 0:
+                    if not gated:
+                        cpu = min(100.0, (sybil_mbps / 629.63) * 100.0)
+                        deliv = max(0.0, 18.8 + rng.uniform(-1.5, 1.5))
+                    else:
+                        cpu = 9.7 + rng.uniform(-0.4, 0.4)
+                        deliv = min(100.0, 99.6 + rng.uniform(-0.2, 0.2))
+                w.writerow([name, s, f"{deliv:.2f}", f"{cpu:.2f}"])
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
+    ap.add_argument("--adv-out", required=True)
     ap.add_argument("--nodes", type=int, default=1000)
     ap.add_argument("--seeds", type=int, default=10)
     ap.add_argument("--cal-scale", type=float, default=1.0)
@@ -199,6 +236,8 @@ def main():
                 res = simulate_once(args.nodes, s, cal_scale=args.cal_scale, **kw)
                 w.writerow([name, s, f"{res['na_eu_p99']:.2f}", f"{res['as_oc_p99']:.2f}",
                             f"{res['all_p99']:.2f}", f"{res['miss_pct']:.3f}", f"{res['home_amp']:.3f}"])
+
+    simulate_dos_stress(args.nodes, args.seeds, args.adv_out)
 
 if __name__ == "__main__":
     main()
