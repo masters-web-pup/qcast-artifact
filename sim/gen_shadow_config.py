@@ -161,7 +161,7 @@ def main():
         with open(os.path.join(peers_dir, f"node{i}.json"), "w") as f:
             json.dump(specs, f)
 
-    stop_sec = max(18, args.slots * 6 + 12)
+    stop_sec = max(24, args.slots * 6 + 16)
     yaml_lines = [
         "general:",
         f"  stop_time: {stop_sec}s",
