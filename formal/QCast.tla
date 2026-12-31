@@ -1,7 +1,7 @@
 ------------------------------ MODULE QCast ------------------------------
-EXTENDS Naturals, FiniteSets, Sequences
+EXTENDS Naturals, FiniteSets
 
-CONSTANTS HonestNodes, ByzNodes, Roots, RMax, MaxH, Fanout
+CONSTANTS HonestPeers, ByzPeers, Roots, RMax, MaxH, Fanout
 
 VARIABLES
     rootCnt,
@@ -12,89 +12,84 @@ VARIABLES
     sentChildren,
     peerChunkH,
     disconnected,
-    honestDeliveredH5,
     byzDealerSplit
 
-Nodes == HonestNodes \cup ByzNodes
+Peers == HonestPeers \cup ByzPeers
 
 Init ==
-    /\ rootCnt = [u \in HonestNodes |-> 0]
-    /\ inflightCnt = [u \in HonestNodes |-> 0]
-    /\ verified = [u \in HonestNodes |-> {}]
-    /\ rejected = [u \in HonestNodes |-> {}]
-    /\ maxFwdH = [u \in HonestNodes |-> 0]
-    /\ sentChildren = [u \in HonestNodes |-> {}]
-    /\ peerChunkH = [u \in HonestNodes |-> [v \in Nodes |-> 0]]
-    /\ disconnected = [u \in HonestNodes |-> {}]
-    /\ honestDeliveredH5 = [u \in HonestNodes |-> FALSE]
+    /\ rootCnt = 0
+    /\ inflightCnt = 0
+    /\ verified = {}
+    /\ rejected = {}
+    /\ maxFwdH = 0
+    /\ sentChildren = {}
+    /\ peerChunkH = [v \in Peers |-> 0]
+    /\ disconnected = {}
     /\ byzDealerSplit = FALSE
 
-ReserveVerify(u, r) ==
-    /\ r \notin verified[u]
-    /\ r \notin rejected[u]
-    /\ rootCnt[u] + inflightCnt[u] < RMax
-    /\ inflightCnt' = [inflightCnt EXCEPT ![u] = @ + 1]
-    /\ UNCHANGED <<rootCnt, verified, rejected, maxFwdH, sentChildren, peerChunkH, disconnected, honestDeliveredH5, byzDealerSplit>>
+ReserveVerify(r) ==
+    /\ r \notin verified
+    /\ r \notin rejected
+    /\ rootCnt + inflightCnt < RMax
+    /\ inflightCnt' = inflightCnt + 1
+    /\ UNCHANGED <<rootCnt, verified, rejected, maxFwdH, sentChildren, peerChunkH, disconnected, byzDealerSplit>>
 
-FinishVerifyValid(u, r) ==
-    /\ inflightCnt[u] > 0
-    /\ r \notin verified[u]
-    /\ inflightCnt' = [inflightCnt EXCEPT ![u] = @ - 1]
-    /\ rootCnt' = [rootCnt EXCEPT ![u] = @ + 1]
-    /\ verified' = [verified EXCEPT ![u] = @ \cup {r}]
-    /\ UNCHANGED <<rejected, maxFwdH, sentChildren, peerChunkH, disconnected, honestDeliveredH5, byzDealerSplit>>
+FinishVerifyValid(r) ==
+    /\ inflightCnt > 0
+    /\ r \notin verified
+    /\ inflightCnt' = inflightCnt - 1
+    /\ rootCnt' = rootCnt + 1
+    /\ verified' = verified \cup {r}
+    /\ UNCHANGED <<rejected, maxFwdH, sentChildren, peerChunkH, disconnected, byzDealerSplit>>
 
-FinishVerifyInvalid(u) ==
-    /\ inflightCnt[u] > 0
-    /\ inflightCnt' = [inflightCnt EXCEPT ![u] = @ - 1]
-    /\ UNCHANGED <<rootCnt, verified, rejected, maxFwdH, sentChildren, peerChunkH, disconnected, honestDeliveredH5, byzDealerSplit>>
+FinishVerifyInvalid ==
+    /\ inflightCnt > 0
+    /\ inflightCnt' = inflightCnt - 1
+    /\ UNCHANGED <<rootCnt, verified, rejected, maxFwdH, sentChildren, peerChunkH, disconnected, byzDealerSplit>>
 
-ReceiveChunk(u, v, h) ==
-    /\ v \in Nodes \ {u}
-    /\ v \notin disconnected[u]
+ReceiveChunk(v, h) ==
+    /\ v \in Peers
+    /\ v \notin disconnected
     /\ h \in 1..MaxH
-    /\ IF peerChunkH[u][v] > 0 /\ h > peerChunkH[u][v]
-       THEN /\ disconnected' = [disconnected EXCEPT ![u] = @ \cup {v}]
-            /\ UNCHANGED <<maxFwdH, sentChildren, peerChunkH, honestDeliveredH5>>
-       ELSE /\ peerChunkH' = [peerChunkH EXCEPT ![u][v] = h]
-            /\ IF h >= 2 /\ h > maxFwdH[u]
-               THEN \E targets \in SUBSET (Nodes \ (sentChildren[u] \cup {u, v})) :
+    /\ (v \in HonestPeers => (peerChunkH[v] = 0 \/ h <= peerChunkH[v]))
+    /\ IF peerChunkH[v] > 0 /\ h > peerChunkH[v]
+       THEN /\ disconnected' = disconnected \cup {v}
+            /\ UNCHANGED <<maxFwdH, sentChildren, peerChunkH>>
+       ELSE /\ peerChunkH' = [peerChunkH EXCEPT ![v] = h]
+            /\ IF h >= 2 /\ h > maxFwdH
+               THEN \E targets \in SUBSET (Peers \ (sentChildren \cup {v})) :
                     /\ Cardinality(targets) <= Fanout
-                    /\ (h >= 4 => (Cardinality(targets) > 0 \/ Nodes \ (sentChildren[u] \cup {u, v}) = {}))
-                    /\ maxFwdH' = [maxFwdH EXCEPT ![u] = h]
-                    /\ sentChildren' = [sentChildren EXCEPT ![u] = @ \cup targets]
-                    /\ honestDeliveredH5' = [honestDeliveredH5 EXCEPT ![u] = @ \/ (h >= 5 /\ Cardinality(targets) > 0)]
+                    /\ (h >= 4 => (Cardinality(targets) > 0 \/ Peers \ (sentChildren \cup {v}) = {}))
+                    /\ maxFwdH' = h
+                    /\ sentChildren' = sentChildren \cup targets
                     /\ UNCHANGED disconnected
-               ELSE UNCHANGED <<maxFwdH, sentChildren, disconnected, honestDeliveredH5>>
+               ELSE UNCHANGED <<maxFwdH, sentChildren, disconnected>>
     /\ UNCHANGED <<rootCnt, inflightCnt, verified, rejected, byzDealerSplit>>
 
-DecodeWithReencode(u, r, mdsConsistent) ==
-    /\ r \in verified[u]
+DecodeWithReencode(r, mdsConsistent) ==
+    /\ r \in verified
     /\ IF ~mdsConsistent
-       THEN /\ rejected' = [rejected EXCEPT ![u] = @ \cup {r}]
+       THEN /\ rejected' = rejected \cup {r}
             /\ byzDealerSplit' = FALSE
-       ELSE /\ UNCHANGED <<rejected, byzDealerSplit>>
-    /\ UNCHANGED <<rootCnt, inflightCnt, verified, maxFwdH, sentChildren, peerChunkH, disconnected, honestDeliveredH5>>
+       ELSE UNCHANGED <<rejected, byzDealerSplit>>
+    /\ UNCHANGED <<rootCnt, inflightCnt, verified, maxFwdH, sentChildren, peerChunkH, disconnected>>
 
 Next ==
-    \/ \E u \in HonestNodes, r \in Roots : ReserveVerify(u, r)
-    \/ \E u \in HonestNodes, r \in Roots : FinishVerifyValid(u, r)
-    \/ \E u \in HonestNodes : FinishVerifyInvalid(u)
-    \/ \E u \in HonestNodes, v \in Nodes, h \in 1..MaxH : ReceiveChunk(u, v, h)
-    \/ \E u \in HonestNodes, r \in Roots, ok \in BOOLEAN : DecodeWithReencode(u, r, ok)
+    \/ \E r \in Roots : ReserveVerify(r)
+    \/ \E r \in Roots : FinishVerifyValid(r)
+    \/ FinishVerifyInvalid
+    \/ \E v \in Peers, h \in 1..MaxH : ReceiveChunk(v, h)
+    \/ \E r \in Roots, ok \in BOOLEAN : DecodeWithReencode(r, ok)
 
-Spec == Init /\ [][Next]_<<rootCnt, inflightCnt, verified, rejected, maxFwdH, sentChildren, peerChunkH, disconnected, honestDeliveredH5, byzDealerSplit>>
+Spec == Init /\ [][Next]_<<rootCnt, inflightCnt, verified, rejected, maxFwdH, sentChildren, peerChunkH, disconnected, byzDealerSplit>>
 
-RootCntNeverExceedsRmax ==
-    \A u \in HonestNodes : rootCnt[u] + inflightCnt[u] <= RMax
+RootCntNeverExceedsRmax == rootCnt + inflightCnt <= RMax
 
-NoHonestDisconnectFromAscending ==
-    \A u \in HonestNodes : (disconnected[u] \cap HonestNodes) = {}
+NoHonestDisconnect == (disconnected \cap HonestPeers) = {}
 
 NoDealerSplit == ~byzDealerSplit
 
 TwoPeerRaceLeavesSlotForH5 ==
-    \A u \in HonestNodes :
-        maxFwdH[u] = 3 => Cardinality(sentChildren[u]) <= 2 * Fanout
+    maxFwdH = 3 => Cardinality(sentChildren) <= 2 * Fanout
 
 ===========================================================================
