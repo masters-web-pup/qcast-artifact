@@ -37,11 +37,11 @@ def write_gml(path):
         for j, (r2, _, _) in enumerate(REGIONS):
             if j < i:
                 continue
-            lat = intra1 / 2.0 if i == j else INTER_RTT[(r1, r2)] / 2.0
+            lat_us = int(round((intra1 if i == j else INTER_RTT[(r1, r2)]) * 500))
             lines.append("  edge [")
             lines.append(f"    source {i}")
             lines.append(f"    target {j}")
-            lines.append(f'    latency "{lat:.1f} ms"')
+            lines.append(f'    latency "{lat_us} us"')
             lines.append("    packet_loss 0.0")
             lines.append("  ]")
     lines.append("]")
