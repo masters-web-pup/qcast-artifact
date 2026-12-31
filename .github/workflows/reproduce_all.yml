@@ -45,7 +45,7 @@ jobs:
             /home/runner/qcast-deps/ngtcp2
             /home/runner/qcast-deps/blst
             /home/runner/qcast-deps/tla2tools.jar
-          key: qcast-crypto-v2-openssl357-${{ runner.os }}
+          key: qcast-crypto-v3-openssl357-${{ runner.os }}
       - name: Setup crypto and TLC deps
         run: bash scripts/setup_deps.sh crypto
       - name: Build binaries
@@ -85,7 +85,7 @@ jobs:
             /home/runner/qcast-deps/ngtcp2
             /home/runner/qcast-deps/blst
             /home/runner/qcast-deps/tla2tools.jar
-          key: qcast-crypto-v2-openssl357-${{ runner.os }}
+          key: qcast-crypto-v3-openssl357-${{ runner.os }}
       - name: Ensure crypto deps and build
         run: |
           bash scripts/setup_deps.sh crypto
@@ -190,10 +190,11 @@ jobs:
       - name: Install Shadow runtime libs and build qcastd
         run: |
           sudo apt-get update
-          sudo apt-get install -y libglib2.0-0 netbase
+          sudo apt-get install -y build-essential libglib2.0-0 netbase
+          sudo sysctl -w vm.max_map_count=1048576 || true
           go mod tidy
           mkdir -p bin
-          go build -o bin/qcastd ./cmd/qcastd
+          CGO_ENABLED=1 go build -o bin/qcastd ./cmd/qcastd
       - name: Run Shadow scenario
         run: |
           SEEDS="${{ github.event.inputs.shadow_seeds || matrix.seeds }}"
