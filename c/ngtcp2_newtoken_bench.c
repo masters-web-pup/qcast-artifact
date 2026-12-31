@@ -189,7 +189,8 @@ static int run_server(const char *ip, int port, const char *cert, const char *ke
     ngtcp2_crypto_ossl_init();
 
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
-    ngtcp2_crypto_ossl_configure_server_context(ctx);
+    SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
+    SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
     SSL_CTX_use_certificate_chain_file(ctx, cert);
     SSL_CTX_use_PrivateKey_file(ctx, key, SSL_FILETYPE_PEM);
     SSL_CTX_set_alpn_select_cb(ctx, alpn_cb, NULL);
@@ -300,9 +301,15 @@ static int run_server(const char *ip, int port, const char *cert, const char *ke
         SSL *ssl = SSL_new(ctx);
         ngtcp2_crypto_ossl_ctx *ossl_ctx = NULL;
         ngtcp2_crypto_ossl_ctx_new(&ossl_ctx, ssl);
+        ngtcp2_conn_set_tls_native_handle(conn, ossl_ctx);
         SSL_set_app_data(ssl, &ref);
         SSL_set_accept_state(ssl);
-        ngtcp2_conn_set_tls_native_handle(conn, ossl_ctx);
+        if (ngtcp2_crypto_ossl_configure_server_session(ssl) != 0) {
+            ngtcp2_conn_del(conn);
+            ngtcp2_crypto_ossl_ctx_del(ossl_ctx);
+            SSL_free(ssl);
+            continue;
+        }
 
         ngtcp2_pkt_info pi = {0};
         ngtcp2_conn_read_pkt(conn, &path, &pi, buf, (size_t)r, now_ns());
@@ -322,7 +329,8 @@ static int run_server(const char *ip, int port, const char *cert, const char *ke
 static int run_client(const char *ip, int port, int trials, const char *label) {
     ngtcp2_crypto_ossl_init();
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
-    ngtcp2_crypto_ossl_configure_client_context(ctx);
+    SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
+    SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
     SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
     SSL_CTX_set1_groups_list(ctx, "X25519MLKEM768");
     static const unsigned char alpn[] = {2, 'h', '3'};
@@ -381,15 +389,26 @@ static int run_client(const char *ip, int port, int trials, const char *label) {
 
         ngtcp2_conn *conn = NULL;
         ngtcp2_crypto_conn_ref ref = {get_conn_cb, NULL};
-        ngtcp2_conn_client_new(&conn, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1, &cb, &st, &tp, NULL, &ref);
+        if (ngtcp2_conn_client_new(&conn, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1, &cb, &st, &tp, NULL, &ref) != 0) {
+            close(fd);
+            continue;
+        }
         ref.user_data = conn;
 
         SSL *ssl = SSL_new(ctx);
         ngtcp2_crypto_ossl_ctx *ossl_ctx = NULL;
         ngtcp2_crypto_ossl_ctx_new(&ossl_ctx, ssl);
-        SSL_set_app_data(ssl, &ref);
-        SSL_set_connect_state(ssl);
         ngtcp2_conn_set_tls_native_handle(conn, ossl_ctx);
+        SSL_set_app_data(ssl, &ref);
+        SSL_set_tlsext_host_name(ssl, "qcast");
+        SSL_set_connect_state(ssl);
+        if (ngtcp2_crypto_ossl_configure_client_session(ssl) != 0) {
+            ngtcp2_conn_del(conn);
+            ngtcp2_crypto_ossl_ctx_del(ossl_ctx);
+            SSL_free(ssl);
+            close(fd);
+            continue;
+        }
 
         ngtcp2_tstamp t0 = now_ns();
         ngtcp2_tstamp t_done = t0;
