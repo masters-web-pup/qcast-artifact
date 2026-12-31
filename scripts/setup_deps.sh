@@ -15,24 +15,29 @@ install_crypto_deps() {
         make install_sw
     fi
 
-    if [ ! -f "$DEPS_DIR/ngtcp2/lib/libngtcp2_crypto_ossl.so" ] && [ ! -f "$DEPS_DIR/ngtcp2/lib/libngtcp2_crypto_ossl.a" ]; then
+    if [ ! -f "$DEPS_DIR/ngtcp2/include/ngtcp2/ngtcp2_crypto_ossl.h" ]; then
         cd /tmp/qcast-build
-        rm -rf ngtcp2
+        rm -rf ngtcp2 "$DEPS_DIR/ngtcp2"
         git clone --depth 1 --recursive https://github.com/ngtcp2/ngtcp2.git
         cd ngtcp2
-        PKG_CONFIG_PATH="$DEPS_DIR/openssl/lib64/pkgconfig" cmake -B build \
-            -DCMAKE_INSTALL_PREFIX="$DEPS_DIR/ngtcp2" \
-            -DCMAKE_INSTALL_LIBDIR=lib \
-            -DENABLE_LIB_ONLY=ON \
-            -DENABLE_OSSL=ON \
-            -DENABLE_OPENSSL=OFF \
-            -DENABLE_GNUTLS=OFF \
-            -DENABLE_BORINGSSL=OFF \
-            -DENABLE_WOLFSSL=OFF \
-            -DENABLE_PICOTLS=OFF \
-            -DOPENSSL_ROOT_DIR="$DEPS_DIR/openssl"
-        cmake --build build -j"$(nproc)"
-        cmake --install build
+        autoreconf -i
+        PKG_CONFIG_PATH="$DEPS_DIR/openssl/lib64/pkgconfig" \
+        CFLAGS="-O3 -I$DEPS_DIR/openssl/include" \
+        LDFLAGS="-L$DEPS_DIR/openssl/lib64 -Wl,-rpath,$DEPS_DIR/openssl/lib64" \
+        ./configure \
+            --prefix="$DEPS_DIR/ngtcp2" \
+            --libdir="$DEPS_DIR/ngtcp2/lib" \
+            --enable-lib-only \
+            --with-ossl \
+            --without-openssl \
+            --without-gnutls \
+            --without-boringssl \
+            --without-wolfssl \
+            --without-picotls
+        make -j"$(nproc)"
+        make install
+        test -f "$DEPS_DIR/ngtcp2/include/ngtcp2/ngtcp2_crypto.h"
+        test -f "$DEPS_DIR/ngtcp2/include/ngtcp2/ngtcp2_crypto_ossl.h"
     fi
 
     if [ ! -f "$DEPS_DIR/blst/libblst.a" ]; then
