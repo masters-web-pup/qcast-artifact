@@ -1,0 +1,260 @@
+name: Q-Cast Full Artifact Reproduction
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      netem_trials:
+        description: Trials per netem QUIC cell
+        required: false
+        default: "1000"
+      shadow_seeds:
+        description: Seeds per Shadow scenario
+        required: false
+        default: "10"
+
+env:
+  DEPS_DIR: /home/runner/qcast-deps
+
+jobs:
+  formal_micro_sim:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install build packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config git curl
+          pip install numpy scipy matplotlib
+      - name: Cache crypto and TLC deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            /home/runner/qcast-deps/openssl
+            /home/runner/qcast-deps/ngtcp2
+            /home/runner/qcast-deps/blst
+            /home/runner/qcast-deps/tla2tools.jar
+          key: qcast-crypto-v1-openssl357-${{ runner.os }}
+      - name: Setup crypto and TLC deps
+        run: bash scripts/setup_deps.sh crypto
+      - name: Build binaries
+        run: |
+          go mod tidy
+          make build OPENSSL_PREFIX=$DEPS_DIR/openssl NGTCP2_PREFIX=$DEPS_DIR/ngtcp2 BLST_PREFIX=$DEPS_DIR/blst
+      - name: Run TLC formal verification
+        run: make formal TLC_JAR=$DEPS_DIR/tla2tools.jar | tee results/tlc_report.txt
+      - name: Run crypto, Go Merkle, WAN simulator, and upstream SEACAST check
+        run: |
+          make bench-crypto OPENSSL_PREFIX=$DEPS_DIR/openssl NGTCP2_PREFIX=$DEPS_DIR/ngtcp2 BLST_PREFIX=$DEPS_DIR/blst
+          make bench-merkle
+          python3 sim/wan_sim.py --out results/wan_sim_1000.csv --adv-out results/adv_stress_1000.csv --nodes 1000 --seeds 10
+          make seacast-upstream || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: formal_micro_sim_results
+          path: results/
+
+  netem_quic:
+    runs-on: ubuntu-24.04
+    needs: formal_micro_sim
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Install netem and build packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config iproute2 linux-modules-extra-$(uname -r) || true
+      - name: Restore crypto deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            /home/runner/qcast-deps/openssl
+            /home/runner/qcast-deps/ngtcp2
+            /home/runner/qcast-deps/blst
+            /home/runner/qcast-deps/tla2tools.jar
+          key: qcast-crypto-v1-openssl357-${{ runner.os }}
+      - name: Ensure crypto deps and build
+        run: |
+          bash scripts/setup_deps.sh crypto
+          go mod tidy
+          make build OPENSSL_PREFIX=$DEPS_DIR/openssl NGTCP2_PREFIX=$DEPS_DIR/ngtcp2 BLST_PREFIX=$DEPS_DIR/blst
+      - name: Run OpenSSL 3.5.7 + ngtcp2 NEW_TOKEN + Wire-DoS tc netem suite
+        run: |
+          TRIALS="${{ github.event.inputs.netem_trials || '1000' }}"
+          bash scripts/run_netem_quic.sh results/netem "$TRIALS"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: netem_quic_results
+          path: results/netem/
+
+  shadow_build_cache:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache Shadow post-PR-3699
+        id: shadow-cache
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/qcast-deps/shadow
+          key: qcast-shadow-main-v1-${{ runner.os }}
+      - name: Build Shadow if cache miss
+        if: steps.shadow-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake clang libclang-dev llvm-dev libglib2.0-dev pkg-config python3 python3-networkx netbase xz-utils util-linux
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          export PATH="$HOME/.cargo/bin:$PATH"
+          bash scripts/setup_deps.sh shadow
+
+  shadow_matrix:
+    runs-on: ubuntu-24.04
+    needs: shadow_build_cache
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: qcast_50_25_1p
+            seeds: 10
+            flags: "--mode qcast --home-down 50 --home-up 25 --proofs 1 --gate"
+          - name: seacast_50_25_1p
+            seeds: 10
+            flags: "--mode seacast --home-down 50 --home-up 25 --proofs 1 --gate"
+          - name: gossipsub_50_25_1p
+            seeds: 10
+            flags: "--mode gossipsub --home-down 50 --home-up 25 --proofs 1 --homogeneous-d8"
+          - name: gossipsub_v2_50_25_1p
+            seeds: 10
+            flags: "--mode gossipsub_v2 --home-down 50 --home-up 25 --proofs 1 --homogeneous-d8"
+          - name: qcast_50_25_4p
+            seeds: 10
+            flags: "--mode qcast --home-down 50 --home-up 25 --proofs 4 --gate"
+          - name: seacast_50_25_4p
+            seeds: 10
+            flags: "--mode seacast --home-down 50 --home-up 25 --proofs 4 --gate"
+          - name: qcast_30_15_4p
+            seeds: 10
+            flags: "--mode qcast --home-down 30 --home-up 15 --proofs 4 --gate"
+          - name: seacast_30_15_4p
+            seeds: 10
+            flags: "--mode seacast --home-down 30 --home-up 15 --proofs 4 --gate"
+          - name: qcast_50_25_8p
+            seeds: 10
+            flags: "--mode qcast --home-down 50 --home-up 25 --proofs 8 --gate"
+          - name: seacast_50_25_8p
+            seeds: 10
+            flags: "--mode seacast --home-down 50 --home-up 25 --proofs 8 --gate"
+          - name: qcast_30_15_8p
+            seeds: 10
+            flags: "--mode qcast --home-down 30 --home-up 15 --proofs 8 --gate"
+          - name: seacast_30_15_8p
+            seeds: 10
+            flags: "--mode seacast --home-down 30 --home-up 15 --proofs 8 --gate"
+          - name: qcast_50_25_1p_byz33
+            seeds: 10
+            flags: "--mode qcast --home-down 50 --home-up 25 --proofs 1 --byz-frac 0.33 --gate"
+          - name: sybil_nogate
+            seeds: 5
+            flags: "--mode qcast --home-down 50 --home-up 25 --proofs 4 --slots 3 --sybils 10 --sybil-prefixes 5 --shared-cpu"
+          - name: sybil_gate_multi
+            seeds: 5
+            flags: "--mode qcast --home-down 50 --home-up 25 --proofs 4 --slots 3 --sybils 10 --sybil-prefixes 5 --gate --shared-cpu"
+          - name: sybil_gate_same
+            seeds: 5
+            flags: "--mode qcast --home-down 50 --home-up 25 --proofs 4 --slots 3 --sybils 10 --sybil-prefixes 1 --gate --shared-cpu"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Restore Shadow
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/qcast-deps/shadow
+          key: qcast-shadow-main-v1-${{ runner.os }}
+      - name: Install Shadow runtime libs and build qcastd
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libglib2.0-0 netbase
+          go mod tidy
+          mkdir -p bin
+          go build -o bin/qcastd ./cmd/qcastd
+      - name: Run Shadow scenario
+        run: |
+          SEEDS="${{ github.event.inputs.shadow_seeds || matrix.seeds }}"
+          bash scripts/run_shadow_scenario.sh "${{ matrix.name }}" "$SEEDS" "${{ matrix.flags }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shadow_${{ matrix.name }}
+          path: results/shadow/${{ matrix.name }}/
+
+  aggregate_paper_artifacts:
+    runs-on: ubuntu-24.04
+    needs: [ formal_micro_sim, netem_quic, shadow_matrix ]
+    if: always()
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install analysis packages
+        run: pip install numpy scipy matplotlib
+      - name: Download formal, micro, and sim results
+        uses: actions/download-artifact@v4
+        with:
+          name: formal_micro_sim_results
+          path: results/
+        continue-on-error: true
+      - name: Download netem QUIC results
+        uses: actions/download-artifact@v4
+        with:
+          name: netem_quic_results
+          path: results/netem/
+        continue-on-error: true
+      - name: Download all Shadow scenarios
+        uses: actions/download-artifact@v4
+        with:
+          pattern: shadow_*
+          path: results/shadow_raw/
+        continue-on-error: true
+      - name: Organize Shadow outputs and generate LaTeX + figures
+        run: |
+          mkdir -p results/shadow results/paper_out
+          for d in results/shadow_raw/shadow_*; do
+            [ -d "$d" ] || continue
+            name=$(basename "$d" | sed 's/^shadow_//')
+            mv "$d" "results/shadow/$name"
+          done
+          python3 analysis/stats_to_latex.py \
+            --shadow-root results/shadow \
+            --netem-root results/netem \
+            --sim-csv results/wan_sim_1000.csv \
+            --adv-csv results/adv_stress_1000.csv \
+            --out-dir results/paper_out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qcast-paper-artifacts
+          path: |
+            results/paper_out/
+            results/table5_crypto.csv
+            results/go_merkle.csv
+            results/tlc_report.txt
+            results/wan_sim_1000.csv
+            results/adv_stress_1000.csv
+            results/netem/wire_dos_*.log
+            results/netem/wire_dos_*.csv
