@@ -79,22 +79,25 @@ static int run_server(const char *ip, int port, const char *cert, const char *ke
         if (conn) {
             last_act = now_ms();
             SSL_set_blocking_mode(conn, 0);
+            size_t w = 0;
+            SSL_write_ex(conn, "1", 1, &w);
             double c0 = now_ms();
             unsigned char buf[16];
             size_t r = 0;
-            while (now_ms() - c0 < 1500.0) {
+            while (now_ms() - c0 < 150.0) {
                 SSL_handle_events(conn);
                 if (SSL_read_ex(conn, buf, sizeof(buf), &r) == 1) break;
                 struct pollfd pfd = {fd, POLLIN, 0};
                 poll(&pfd, 1, 2);
             }
             SSL_shutdown(conn);
+            SSL_handle_events(conn);
             SSL_free(conn);
             handled++;
             continue;
         }
         struct pollfd pfd = {fd, POLLIN, 0};
-        poll(&pfd, 1, 10);
+        poll(&pfd, 1, 5);
         if (handled > 0 && now_ms() - last_act > 8000.0) break;
     }
 
@@ -123,7 +126,7 @@ static int new_sess_cb(SSL *ssl, SSL_SESSION *sess) {
     return 1;
 }
 
-static double dial_once(SSL_CTX *ctx, const char *ip, int port, int use_resume) {
+static double dial_once(SSL_CTX *ctx, const char *ip, int port, int use_resume, int wait_ticket) {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
@@ -150,7 +153,7 @@ static double dial_once(SSL_CTX *ctx, const char *ip, int port, int use_resume) 
         int err = SSL_get_error(ssl, rc);
         if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) break;
         struct pollfd pfd = {fd, POLLIN, 0};
-        poll(&pfd, 1, 5);
+        poll(&pfd, 1, 2);
         SSL_handle_events(ssl);
     }
     double dt = now_ms() - t0;
@@ -158,17 +161,20 @@ static double dial_once(SSL_CTX *ctx, const char *ip, int port, int use_resume) 
     if (rc == 1) {
         size_t w = 0;
         SSL_write_ex(ssl, "ok", 2, &w);
-        double w0 = now_ms();
-        while (now_ms() - w0 < 250.0) {
-            SSL_handle_events(ssl);
-            unsigned char tmp[8];
-            size_t r = 0;
-            if (SSL_read_ex(ssl, tmp, sizeof(tmp), &r) == 1) break;
-            if (use_resume && saved_sess) break;
-            struct pollfd pfd = {fd, POLLIN, 0};
-            poll(&pfd, 1, 5);
+        SSL_handle_events(ssl);
+        if (wait_ticket) {
+            double w0 = now_ms();
+            while (now_ms() - w0 < 400.0 && !saved_sess) {
+                SSL_handle_events(ssl);
+                unsigned char tmp[8];
+                size_t r = 0;
+                SSL_read_ex(ssl, tmp, sizeof(tmp), &r);
+                struct pollfd pfd = {fd, POLLIN, 0};
+                poll(&pfd, 1, 5);
+            }
         }
         SSL_shutdown(ssl);
+        SSL_handle_events(ssl);
     }
     SSL_free(ssl);
     close(fd);
@@ -185,7 +191,7 @@ typedef struct {
 static void *flood_worker(void *p) {
     flood_arg_t *a = (flood_arg_t *)p;
     for (int i = 0; i < a->count; i++) {
-        dial_once(a->ctx, a->ip, a->port, 0);
+        dial_once(a->ctx, a->ip, a->port, 0, 0);
     }
     return NULL;
 }
@@ -213,12 +219,12 @@ static int run_client(const char *ip, int port, int trials, int resume, int thre
 
     if (resume) {
         for (int tries = 0; tries < 5 && !saved_sess; tries++) {
-            dial_once(ctx, ip, port, 0);
+            dial_once(ctx, ip, port, 0, 1);
         }
     }
     printf("profile,trial,latency_ms\n");
     for (int i = 0; i < trials; i++) {
-        double dt = dial_once(ctx, ip, port, resume);
+        double dt = dial_once(ctx, ip, port, resume, 0);
         if (dt > 0) {
             printf("%s,%d,%.3f\n", label, i, dt);
         }
