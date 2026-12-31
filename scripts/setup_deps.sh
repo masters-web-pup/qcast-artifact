@@ -21,21 +21,22 @@ install_crypto_deps() {
         git clone --depth 1 --recursive https://github.com/ngtcp2/ngtcp2.git
         cd ngtcp2
         autoreconf -i
-        PKG_CONFIG_PATH="$DEPS_DIR/openssl/lib64/pkgconfig" \
+        export PKG_CONFIG_PATH="$DEPS_DIR/openssl/lib64/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+        pkg-config --modversion openssl
         CFLAGS="-O3 -I$DEPS_DIR/openssl/include" \
         LDFLAGS="-L$DEPS_DIR/openssl/lib64 -Wl,-rpath,$DEPS_DIR/openssl/lib64" \
         ./configure \
             --prefix="$DEPS_DIR/ngtcp2" \
             --libdir="$DEPS_DIR/ngtcp2/lib" \
-            --enable-lib-only \
             --with-ossl \
-            --without-openssl \
             --without-gnutls \
             --without-boringssl \
             --without-wolfssl \
             --without-picotls
-        make -j"$(nproc)"
-        make install
+        make -j"$(nproc)" -C lib
+        make -j"$(nproc)" -C crypto
+        make -C lib install
+        make -C crypto install
         test -f "$DEPS_DIR/ngtcp2/include/ngtcp2/ngtcp2_crypto.h"
         test -f "$DEPS_DIR/ngtcp2/include/ngtcp2/ngtcp2_crypto_ossl.h"
     fi
