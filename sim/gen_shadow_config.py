@@ -27,7 +27,7 @@ INTER_RTT = {
 
 def write_gml(path):
     lines = ["graph [", "  directed 0"]
-    for i, (name, _, _) in enumerate(REGIONS):
+    for i, (_, _, _) in enumerate(REGIONS):
         lines.append("  node [")
         lines.append(f"    id {i}")
         lines.append('    host_bandwidth_down "10 Gbit"')
@@ -161,11 +161,12 @@ def main():
         with open(os.path.join(peers_dir, f"node{i}.json"), "w") as f:
             json.dump(specs, f)
 
-    stop_sec = max(14, args.slots * 6 + 10)
+    stop_sec = max(18, args.slots * 6 + 12)
     yaml_lines = [
         "general:",
         f"  stop_time: {stop_sec}s",
         f"  seed: {args.seed}",
+        "  model_unblocked_syscall_latency: true",
         "network:",
         "  graph:",
         "    type: gml",
@@ -186,7 +187,7 @@ def main():
             f"-mode={args.mode}",
             f"-proofs={args.proofs}",
             f"-slots={args.slots}",
-            f"-duration={stop_sec - 2}",
+            f"-duration={stop_sec - 4}",
             f"-uplink-mbps={up_mbps}",
             f"-gate={'true' if args.gate else 'false'}",
             f"-shared-cpu={'true' if args.shared_cpu else 'false'}",
@@ -204,13 +205,16 @@ def main():
         yaml_lines.extend([
             f"  node{i}:",
             f"    network_node_id: {reg_assign[i]}",
-            f"    ip_addr: {ips[i]}",
+            f'    ip_addr: "{ips[i]}"',
             f'    bandwidth_down: "{bw_down}"',
             f'    bandwidth_up: "{bw_up}"',
             "    processes:",
             f"      - path: {os.path.abspath(args.bin)}",
             f'        args: "{" ".join(flags)}"',
             "        start_time: 1s",
+            "        environment:",
+            '          GODEBUG: "asyncpreemptoff=1"',
+            '          GOMAXPROCS: "1"',
         ])
 
     victim_targets = f"{ips[0]}:9000,{ips[1]}:9000"
@@ -223,18 +227,21 @@ def main():
             "-sybil=true",
             f"-sybil-targets={victim_targets}",
             f"-slots={args.slots}",
-            f"-duration={stop_sec - 2}",
+            f"-duration={stop_sec - 5}",
         ]
         yaml_lines.extend([
             f"  sybil{s}:",
             "    network_node_id: 0",
-            f"    ip_addr: {sip}",
+            f'    ip_addr: "{sip}"',
             '    bandwidth_down: "1 Gbit"',
             '    bandwidth_up: "1 Gbit"',
             "    processes:",
             f"      - path: {os.path.abspath(args.bin)}",
             f'        args: "{" ".join(sflags)}"',
             "        start_time: 2s",
+            "        environment:",
+            '          GODEBUG: "asyncpreemptoff=1"',
+            '          GOMAXPROCS: "1"',
         ])
 
     with open(os.path.join(args.out_dir, "shadow.yaml"), "w") as f:
