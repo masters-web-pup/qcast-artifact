@@ -20,23 +20,24 @@ import (
 )
 
 const (
-	FrameChunk       byte = 1
-	FramePull        byte = 2
-	FrameHave        byte = 3
-	FrameBeacon      byte = 4
-	FrameGossipFull  byte = 5
-	FrameIHaveFull   byte = 6
-	FrameIWantFull   byte = 7
-	MaxH             uint8 = 6
-	HeaderWireBytes        = 3100
-	MetaWireBytes          = 192
-	OrphanMaxPerPeer       = 4
-	OrphanTTL              = 50 * time.Millisecond
-	RMaxPerAggSlot         = 2
-	UntrPerPrefix          = 4
-	GlobalSTARKCap         = 16
-	MaxRepairPerRoot       = 32
-	RepairReplyCap         = 4
+	FrameChunk          byte = 1
+	FramePull           byte = 2
+	FrameHave           byte = 3
+	FrameBeacon         byte = 4
+	FrameGossipFull     byte = 5
+	FrameIHaveFull      byte = 6
+	FrameIWantFull      byte = 7
+	MaxH                uint8 = 6
+	HeaderWireBytes           = 3100
+	MetaWireBytes             = 192
+	OrphanMaxPerPeer          = 16
+	OrphanTTL                 = 500 * time.Millisecond
+	RMaxPerAggSlot            = 2
+	UntrPerPrefix             = 4
+	GlobalSTARKCap            = 16
+	MaxRepairHome             = 32
+	MaxRepairDC               = 128
+	RepairReplyCap            = 4
 )
 
 type Config struct {
@@ -239,7 +240,7 @@ func (n *Node) RegisterPeer(id int, addr string, isMesh, isDC, isStaked bool, co
 		Conn:       conn,
 		sentHeader: make(map[[32]byte]bool),
 		peerHave:   make(map[[32]byte]uint32),
-		peerTok:    16,
+		peerTok:    64,
 	}
 	n.mu.Lock()
 	n.peers[id] = pc
@@ -544,11 +545,12 @@ func (n *Node) OriginBroadcast(slot uint64, committeeID, aggID uint32, payload [
 			Proof:    rs.proofs[j],
 			Payload:  shards[j],
 		}
-		for s := 0; s < 2 && s < stripe; s++ {
-			target := peers[(j+s)%stripe]
+		for s := 0; s < 4 && s < len(peers); s++ {
+			target := peers[(j+s)%len(peers)]
 			go n.sendChunk(target, f, false)
 		}
 	}
+	_ = stripe
 	return tree.Root, nil
 }
 
@@ -573,19 +575,36 @@ func (n *Node) OnChunk(pc *PeerConn, f *ChunkFrame) {
 	}
 	if !verified {
 		if !n.Cfg.EnableGate {
+			if _, inflight := n.inflightRoots[f.Root]; inflight {
+				n.inflightRoots[f.Root] = append(n.inflightRoots[f.Root], pendingItem{peer: pc, frame: f})
+				n.mu.Unlock()
+				return
+			}
+			if !f.HasHdr {
+				if pc.IsMesh {
+					n.bufferOrphanLocked(pc.ID, f)
+				}
+				n.mu.Unlock()
+				return
+			}
+			n.inflightRoots[f.Root] = nil
 			n.mu.Unlock()
 			n.verifyHeaderUnlocked(pc, f, false)
 			return
 		}
 		if q, inflight := n.inflightRoots[f.Root]; inflight {
-			if len(q) < 4 {
-				meshCnt := 0
+			if pc.IsMesh {
+				if len(q) < 32 {
+					n.inflightRoots[f.Root] = append(q, pendingItem{peer: pc, frame: f})
+				}
+			} else {
+				untrCnt := 0
 				for _, it := range q {
-					if it.peer.IsMesh {
-						meshCnt++
+					if !it.peer.IsMesh {
+						untrCnt++
 					}
 				}
-				if pc.IsMesh || len(q)-meshCnt < 2 {
+				if untrCnt < 2 {
 					n.inflightRoots[f.Root] = append(q, pendingItem{peer: pc, frame: f})
 				}
 			}
@@ -650,9 +669,11 @@ func (n *Node) verifyHeaderUnlocked(pc *PeerConn, f *ChunkFrame, preDebited bool
 		n.mu.Lock()
 		if n.Cfg.EnableGate {
 			n.releaseRootSlotLocked(f.Hdr.Slot, f.Hdr.AggID, false)
-			pending := n.inflightRoots[f.Root]
-			delete(n.inflightRoots, f.Root)
-			n.mu.Unlock()
+		}
+		pending := n.inflightRoots[f.Root]
+		delete(n.inflightRoots, f.Root)
+		n.mu.Unlock()
+		if n.Cfg.EnableGate {
 			_ = pc.Conn.CloseWithError(1, "invalid header signature")
 			for _, it := range pending {
 				if it.frame.HasHdr {
@@ -660,9 +681,7 @@ func (n *Node) verifyHeaderUnlocked(pc *PeerConn, f *ChunkFrame, preDebited bool
 					break
 				}
 			}
-			return
 		}
-		n.mu.Unlock()
 		return
 	}
 
@@ -737,7 +756,7 @@ func (n *Node) processVerifiedChunk(pc *PeerConn, rs *rootState, f *ChunkFrame) 
 	}
 	if n.Cfg.EnableHaveCancel && isNew {
 		for _, w := range n.peers {
-			if w.ID != pc.ID {
+			if w.ID != pc.ID && w.IsMesh {
 				go n.sendHave(w, f.Root, rs.haveMask)
 			}
 		}
@@ -927,17 +946,23 @@ func (n *Node) repairLoop(root [32]byte, rs *rootState) {
 			return
 		}
 		rs.repairTicks++
-		if rs.repairTicks > 3 {
+		if rs.repairTicks > 6 {
 			rs.evicted = true
 			delete(n.activeRoots, root)
 			n.mu.Unlock()
 			return
 		}
 		mask := rs.haveMask
-		peers := n.orderedPeersLocked(-1, 2)
+		allMesh := n.orderedPeersLocked(-1, 0)
+		var picks []*PeerConn
+		if len(allMesh) > 0 {
+			for k := 0; k < 2 && k < len(allMesh); k++ {
+				picks = append(picks, allMesh[(attempt*2+k)%len(allMesh)])
+			}
+		}
 		n.mu.Unlock()
 
-		for _, w := range peers {
+		for _, w := range picks {
 			go n.sendPull(w, root, mask)
 		}
 	}
@@ -947,9 +972,13 @@ func (n *Node) onPullChunks(pc *PeerConn, root [32]byte, peerMask uint32) {
 	if n.Cfg.IsByzantine {
 		return
 	}
+	maxRep := MaxRepairHome
+	if n.Cfg.IsDC {
+		maxRep = MaxRepairDC
+	}
 	n.mu.Lock()
 	rs, ok := n.verifiedRoots[root]
-	if !ok || rs.repairSent >= MaxRepairPerRoot {
+	if !ok || rs.repairSent >= maxRep {
 		n.mu.Unlock()
 		return
 	}
@@ -957,7 +986,7 @@ func (n *Node) onPullChunks(pc *PeerConn, root [32]byte, peerMask uint32) {
 	sent := 0
 	for j := 0; j < qcrypto.TotalShards && sent < RepairReplyCap; j++ {
 		if rs.shards[j] != nil && (peerMask&(1<<j)) == 0 {
-			if rs.repairSent >= MaxRepairPerRoot {
+			if rs.repairSent >= maxRep {
 				break
 			}
 			rs.repairSent++
@@ -1072,7 +1101,7 @@ func (n *Node) currentFanoutLocked() int {
 func (n *Node) selectChildrenLocked(excludeID int, sent map[int]bool, root [32]byte, idx uint8, count int) []*PeerConn {
 	var cands []*PeerConn
 	for _, p := range n.peers {
-		if p.ID == excludeID || sent[p.ID] {
+		if !p.IsMesh || p.ID == excludeID || sent[p.ID] {
 			continue
 		}
 		if n.Cfg.EnableHaveCancel {
@@ -1085,11 +1114,11 @@ func (n *Node) selectChildrenLocked(excludeID int, sent map[int]bool, root [32]b
 		}
 		cands = append(cands, p)
 	}
-	n.sortPeersPerigee(cands)
+	sort.Slice(cands, func(i, j int) bool { return cands[i].ID < cands[j].ID })
 	if len(cands) <= count {
 		return cands
 	}
-	offset := int(idx) % len(cands)
+	offset := (n.Cfg.NodeID*7 + int(idx)*3) % len(cands)
 	out := make([]*PeerConn, 0, count)
 	for i := 0; i < count; i++ {
 		out = append(out, cands[(offset+i)%len(cands)])
@@ -1100,7 +1129,7 @@ func (n *Node) selectChildrenLocked(excludeID int, sent map[int]bool, root [32]b
 func (n *Node) orderedPeersLocked(excludeID, limit int) []*PeerConn {
 	var list []*PeerConn
 	for _, p := range n.peers {
-		if p.ID != excludeID {
+		if p.IsMesh && p.ID != excludeID {
 			list = append(list, p)
 		}
 	}
@@ -1130,7 +1159,11 @@ func (n *Node) sortPeersPerigee(list []*PeerConn) {
 		if list[i].IsDC != list[j].IsDC {
 			return list[i].IsDC
 		}
-		return score(list[i]) < score(list[j])
+		s1, s2 := score(list[i]), score(list[j])
+		if s1 != s2 {
+			return s1 < s2
+		}
+		return list[i].ID < list[j].ID
 	})
 }
 
