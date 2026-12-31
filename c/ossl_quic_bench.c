@@ -3,7 +3,9 @@
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
+#include <signal.h>
 #include <time.h>
+#include <poll.h>
 #include <pthread.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -11,6 +13,13 @@
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/bio.h>
+
+static volatile sig_atomic_t stop_srv = 0;
+
+static void on_sig(int sig) {
+    (void)sig;
+    stop_srv = 1;
+}
 
 static double now_ms(void) {
     struct timespec ts;
@@ -30,6 +39,9 @@ static int alpn_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen,
 }
 
 static int run_server(const char *ip, int port, const char *cert, const char *key, int no_validate, int max_conns) {
+    signal(SIGTERM, on_sig);
+    signal(SIGINT, on_sig);
+
     SSL_CTX *ctx = SSL_CTX_new(OSSL_QUIC_server_method());
     if (!ctx) return 1;
     if (SSL_CTX_use_certificate_chain_file(ctx, cert) != 1) return 1;
@@ -52,25 +64,42 @@ static int run_server(const char *ip, int port, const char *cert, const char *ke
     if (!listener) return 1;
     BIO *bio = BIO_new_dgram(fd, BIO_NOCLOSE);
     SSL_set_bio(listener, bio, bio);
+    SSL_set_blocking_mode(listener, 0);
     if (SSL_listen(listener) != 1) return 1;
 
     struct rusage ru0, ru1;
     getrusage(RUSAGE_SELF, &ru0);
     double t0 = now_ms();
+    double last_act = t0;
     int handled = 0;
 
-    while (max_conns <= 0 || handled < max_conns) {
+    while (!stop_srv && (max_conns <= 0 || handled < max_conns)) {
+        SSL_handle_events(listener);
         SSL *conn = SSL_accept_connection(listener, 0);
-        if (!conn) continue;
-        unsigned char buf[16];
-        size_t r = 0;
-        SSL_read_ex(conn, buf, sizeof(buf), &r);
-        SSL_shutdown(conn);
-        SSL_free(conn);
-        handled++;
+        if (conn) {
+            last_act = now_ms();
+            SSL_set_blocking_mode(conn, 0);
+            double c0 = now_ms();
+            unsigned char buf[16];
+            size_t r = 0;
+            while (now_ms() - c0 < 1500.0) {
+                SSL_handle_events(conn);
+                if (SSL_read_ex(conn, buf, sizeof(buf), &r) == 1) break;
+                struct pollfd pfd = {fd, POLLIN, 0};
+                poll(&pfd, 1, 2);
+            }
+            SSL_shutdown(conn);
+            SSL_free(conn);
+            handled++;
+            continue;
+        }
+        struct pollfd pfd = {fd, POLLIN, 0};
+        poll(&pfd, 1, 10);
+        if (handled > 0 && now_ms() - last_act > 8000.0) break;
     }
 
     double elapsed_s = (now_ms() - t0) / 1000.0;
+    if (elapsed_s < 1e-6) elapsed_s = 1e-6;
     getrusage(RUSAGE_SELF, &ru1);
     double cpu_s = (ru1.ru_utime.tv_sec - ru0.ru_utime.tv_sec) +
                    (ru1.ru_utime.tv_usec - ru0.ru_utime.tv_usec) * 1e-6 +
@@ -106,6 +135,7 @@ static double dial_once(SSL_CTX *ctx, const char *ip, int port, int use_resume) 
     SSL *ssl = SSL_new(ctx);
     BIO *bio = BIO_new_dgram(fd, BIO_NOCLOSE);
     SSL_set_bio(ssl, bio, bio);
+    SSL_set_blocking_mode(ssl, 0);
     static const unsigned char alpn[] = {2, 'h', '3'};
     SSL_set_alpn_protos(ssl, alpn, sizeof(alpn));
     if (use_resume && saved_sess) {
@@ -113,15 +143,31 @@ static double dial_once(SSL_CTX *ctx, const char *ip, int port, int use_resume) 
     }
 
     double t0 = now_ms();
-    int rc = SSL_connect(ssl);
+    int rc = 0;
+    while (now_ms() - t0 < 4000.0) {
+        rc = SSL_connect(ssl);
+        if (rc == 1) break;
+        int err = SSL_get_error(ssl, rc);
+        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) break;
+        struct pollfd pfd = {fd, POLLIN, 0};
+        poll(&pfd, 1, 5);
+        SSL_handle_events(ssl);
+    }
     double dt = now_ms() - t0;
 
     if (rc == 1) {
         size_t w = 0;
         SSL_write_ex(ssl, "ok", 2, &w);
-        unsigned char tmp[8];
-        size_t r = 0;
-        SSL_read_ex(ssl, tmp, sizeof(tmp), &r);
+        double w0 = now_ms();
+        while (now_ms() - w0 < 250.0) {
+            SSL_handle_events(ssl);
+            unsigned char tmp[8];
+            size_t r = 0;
+            if (SSL_read_ex(ssl, tmp, sizeof(tmp), &r) == 1) break;
+            if (use_resume && saved_sess) break;
+            struct pollfd pfd = {fd, POLLIN, 0};
+            poll(&pfd, 1, 5);
+        }
         SSL_shutdown(ssl);
     }
     SSL_free(ssl);
@@ -166,7 +212,9 @@ static int run_client(const char *ip, int port, int trials, int resume, int thre
     }
 
     if (resume) {
-        dial_once(ctx, ip, port, 0);
+        for (int tries = 0; tries < 5 && !saved_sess; tries++) {
+            dial_once(ctx, ip, port, 0);
+        }
     }
     printf("profile,trial,latency_ms\n");
     for (int i = 0; i < trials; i++) {
