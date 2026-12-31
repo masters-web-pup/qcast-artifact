@@ -143,11 +143,13 @@ static int drive_udp(int fd, ngtcp2_conn *conn, struct sockaddr_in *peer, int is
             break;
         }
 
+        if (is_server && submitted_nt) return 0;
+
         if (ngtcp2_conn_get_handshake_completed(conn)) {
             if (!*done) {
                 *done = 1;
                 if (hs_done_ts) *hs_done_ts = now_ns();
-                post_hs_until = now_ns() + 250 * NGTCP2_MILLISECONDS;
+                post_hs_until = now_ns() + 300 * NGTCP2_MILLISECONDS;
             }
             if (is_server && !submitted_nt && secret) {
                 uint8_t next_tok[64];
@@ -164,7 +166,7 @@ static int drive_udp(int fd, ngtcp2_conn *conn, struct sockaddr_in *peer, int is
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(fd, &rfds);
-        struct timeval tv = {0, 20000};
+        struct timeval tv = {0, 10000};
         int sr = select(fd + 1, &rfds, NULL, NULL, &tv);
         if (sr > 0) {
             struct sockaddr_in from;
@@ -326,6 +328,88 @@ static int run_server(const char *ip, int port, const char *cert, const char *ke
     return 0;
 }
 
+static double run_client_once(SSL_CTX *ctx, struct sockaddr_in *srv, int *used_out) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in loc = {0};
+    loc.sin_family = AF_INET;
+    bind(fd, (struct sockaddr *)&loc, sizeof(loc));
+    socklen_t llen = sizeof(loc);
+    getsockname(fd, (struct sockaddr *)&loc, &llen);
+
+    ngtcp2_callbacks cb = {0};
+    cb.client_initial = ngtcp2_crypto_client_initial_cb;
+    cb.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
+    cb.recv_retry = ngtcp2_crypto_recv_retry_cb;
+    cb.recv_new_token = recv_new_token_cb;
+    cb.encrypt = ngtcp2_crypto_encrypt_cb;
+    cb.decrypt = ngtcp2_crypto_decrypt_cb;
+    cb.hp_mask = ngtcp2_crypto_hp_mask_cb;
+    cb.rand = rand_cb;
+    cb.get_new_connection_id = get_new_cid_cb;
+    cb.update_key = ngtcp2_crypto_update_key_cb;
+    cb.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+    cb.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+    cb.get_path_challenge_data = ngtcp2_crypto_get_path_challenge_data_cb;
+
+    ngtcp2_settings st;
+    ngtcp2_settings_default(&st);
+    st.initial_ts = now_ns();
+    int used = 0;
+    if (cached_token_len > 0) {
+        st.token = cached_token;
+        st.tokenlen = cached_token_len;
+        used = 1;
+    }
+    *used_out = used;
+
+    ngtcp2_transport_params tp;
+    ngtcp2_transport_params_default(&tp);
+    tp.initial_max_data = 1048576;
+    tp.initial_max_streams_uni = 128;
+
+    ngtcp2_cid dcid, scid;
+    RAND_bytes(dcid.data, 8);
+    dcid.datalen = 8;
+    RAND_bytes(scid.data, 8);
+    scid.datalen = 8;
+    ngtcp2_path path = {{(struct sockaddr *)&loc, llen}, {(struct sockaddr *)srv, sizeof(*srv)}, NULL};
+
+    ngtcp2_conn *conn = NULL;
+    ngtcp2_crypto_conn_ref ref = {get_conn_cb, NULL};
+    if (ngtcp2_conn_client_new(&conn, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1, &cb, &st, &tp, NULL, &ref) != 0) {
+        close(fd);
+        return -1.0;
+    }
+    ref.user_data = conn;
+
+    SSL *ssl = SSL_new(ctx);
+    ngtcp2_crypto_ossl_ctx *ossl_ctx = NULL;
+    ngtcp2_crypto_ossl_ctx_new(&ossl_ctx, ssl);
+    ngtcp2_conn_set_tls_native_handle(conn, ossl_ctx);
+    SSL_set_app_data(ssl, &ref);
+    SSL_set_tlsext_host_name(ssl, "qcast");
+    SSL_set_connect_state(ssl);
+    if (ngtcp2_crypto_ossl_configure_client_session(ssl) != 0) {
+        ngtcp2_conn_del(conn);
+        ngtcp2_crypto_ossl_ctx_del(ossl_ctx);
+        SSL_free(ssl);
+        close(fd);
+        return -1.0;
+    }
+
+    ngtcp2_tstamp t0 = now_ns();
+    ngtcp2_tstamp t_done = t0;
+    int done = 0;
+    int ok = drive_udp(fd, conn, srv, 0, NULL, &done, &t_done);
+    double dt_ms = (ok == 0 && done) ? (double)(t_done - t0) / 1e6 : -1.0;
+
+    ngtcp2_conn_del(conn);
+    ngtcp2_crypto_ossl_ctx_del(ossl_ctx);
+    SSL_free(ssl);
+    close(fd);
+    return dt_ms;
+}
+
 static int run_client(const char *ip, int port, int trials, const char *label) {
     ngtcp2_crypto_ossl_init();
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
@@ -341,86 +425,18 @@ static int run_client(const char *ip, int port, int trials, const char *label) {
     srv.sin_port = htons((uint16_t)port);
     inet_pton(AF_INET, ip, &srv.sin_addr);
 
+    for (int w = 0; w < 5 && cached_token_len == 0; w++) {
+        int u = 0;
+        run_client_once(ctx, &srv, &u);
+    }
+
     printf("profile,trial,latency_ms,used_new_token\n");
-    for (int i = 0; i <= trials; i++) {
-        int fd = socket(AF_INET, SOCK_DGRAM, 0);
-        struct sockaddr_in loc = {0};
-        loc.sin_family = AF_INET;
-        bind(fd, (struct sockaddr *)&loc, sizeof(loc));
-        socklen_t llen = sizeof(loc);
-        getsockname(fd, (struct sockaddr *)&loc, &llen);
-
-        ngtcp2_callbacks cb = {0};
-        cb.client_initial = ngtcp2_crypto_client_initial_cb;
-        cb.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
-        cb.recv_retry = ngtcp2_crypto_recv_retry_cb;
-        cb.recv_new_token = recv_new_token_cb;
-        cb.encrypt = ngtcp2_crypto_encrypt_cb;
-        cb.decrypt = ngtcp2_crypto_decrypt_cb;
-        cb.hp_mask = ngtcp2_crypto_hp_mask_cb;
-        cb.rand = rand_cb;
-        cb.get_new_connection_id = get_new_cid_cb;
-        cb.update_key = ngtcp2_crypto_update_key_cb;
-        cb.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
-        cb.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
-        cb.get_path_challenge_data = ngtcp2_crypto_get_path_challenge_data_cb;
-
-        ngtcp2_settings st;
-        ngtcp2_settings_default(&st);
-        st.initial_ts = now_ns();
+    for (int i = 1; i <= trials; i++) {
         int used = 0;
-        if (cached_token_len > 0) {
-            st.token = cached_token;
-            st.tokenlen = cached_token_len;
-            used = 1;
+        double dt = run_client_once(ctx, &srv, &used);
+        if (dt > 0) {
+            printf("%s,%d,%.3f,%d\n", label, i, dt, used);
         }
-
-        ngtcp2_transport_params tp;
-        ngtcp2_transport_params_default(&tp);
-        tp.initial_max_data = 1048576;
-        tp.initial_max_streams_uni = 128;
-
-        ngtcp2_cid dcid, scid;
-        RAND_bytes(dcid.data, 8);
-        dcid.datalen = 8;
-        RAND_bytes(scid.data, 8);
-        scid.datalen = 8;
-        ngtcp2_path path = {{(struct sockaddr *)&loc, llen}, {(struct sockaddr *)&srv, sizeof(srv)}, NULL};
-
-        ngtcp2_conn *conn = NULL;
-        ngtcp2_crypto_conn_ref ref = {get_conn_cb, NULL};
-        if (ngtcp2_conn_client_new(&conn, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1, &cb, &st, &tp, NULL, &ref) != 0) {
-            close(fd);
-            continue;
-        }
-        ref.user_data = conn;
-
-        SSL *ssl = SSL_new(ctx);
-        ngtcp2_crypto_ossl_ctx *ossl_ctx = NULL;
-        ngtcp2_crypto_ossl_ctx_new(&ossl_ctx, ssl);
-        ngtcp2_conn_set_tls_native_handle(conn, ossl_ctx);
-        SSL_set_app_data(ssl, &ref);
-        SSL_set_tlsext_host_name(ssl, "qcast");
-        SSL_set_connect_state(ssl);
-        if (ngtcp2_crypto_ossl_configure_client_session(ssl) != 0) {
-            ngtcp2_conn_del(conn);
-            ngtcp2_crypto_ossl_ctx_del(ossl_ctx);
-            SSL_free(ssl);
-            close(fd);
-            continue;
-        }
-
-        ngtcp2_tstamp t0 = now_ns();
-        ngtcp2_tstamp t_done = t0;
-        int done = 0;
-        if (drive_udp(fd, conn, &srv, 0, NULL, &done, &t_done) == 0 && done && i > 0) {
-            double dt_ms = (double)(t_done - t0) / 1e6;
-            printf("%s,%d,%.3f,%d\n", label, i, dt_ms, used);
-        }
-        ngtcp2_conn_del(conn);
-        ngtcp2_crypto_ossl_ctx_del(ossl_ctx);
-        SSL_free(ssl);
-        close(fd);
     }
     SSL_CTX_free(ctx);
     return 0;
