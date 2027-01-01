@@ -118,11 +118,12 @@ PromotePending ==
            p == head[1]
            r == head[2]
        IN
+       /\ r \notin inflightRoots
+       /\ (rootCnt + inflightAgg < Rmax \/ rootCnt = Rmax \/ r \in verifiedRoots \/ r \in rejectedRoots)
        /\ pending' = Tail(pending)
        /\ IF /\ p \notin disconnected
              /\ r \notin verifiedRoots
              /\ r \notin rejectedRoots
-             /\ r \notin inflightRoots
              /\ rootCnt + inflightAgg < Rmax
              /\ (p \in ByzPeers => untrBudget > 0)
              /\ peerTok[p] > 0
