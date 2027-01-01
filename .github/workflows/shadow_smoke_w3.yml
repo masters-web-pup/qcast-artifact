@@ -1,0 +1,67 @@
+name: Shadow_Smoke_W3
+
+on:
+  workflow_dispatch:
+
+jobs:
+  smoke_w3:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.0'
+
+      - name: Setup Shadow dependencies
+        run: |
+          bash scripts/setup_deps.sh
+
+      - name: Build qcastd
+        run: |
+          mkdir -p bin
+          go build -o bin/qcastd ./cmd/qcastd
+
+      - name: Run 3-seed Workstream 3 smoke scenarios
+        run: |
+          bash scripts/run_shadow_scenario.sh qcast_50_25_1p 3 "--mode qcast --home-down 50 --home-up 25 --proofs 1 --slots 1 --gate --adaptive-fanout"
+          bash scripts/run_shadow_scenario.sh seacast_50_25_1p 3 "--mode seacast --home-down 50 --home-up 25 --proofs 1 --slots 1"
+          bash scripts/run_shadow_scenario.sh qcast_50_25_1p_byz33 3 "--mode qcast --home-down 50 --home-up 25 --proofs 1 --slots 1 --byz-frac 0.33 --gate --adaptive-fanout"
+          bash scripts/run_shadow_scenario.sh sybil_gated_p5 3 "--mode qcast --home-down 50 --home-up 25 --proofs 4 --slots 3 --sybils 20 --sybil-prefixes 5 --gate --adaptive-fanout"
+
+      - name: Summarize smoke results
+        run: |
+          python3 - <<'PY'
+          import csv, glob, os, numpy as np
+
+          for scen in ["qcast_50_25_1p", "seacast_50_25_1p", "qcast_50_25_1p_byz33", "sybil_gated_p5"]:
+              seeds = sorted(glob.glob(f"results/shadow/{scen}/seed_*"))
+              p99s, dec_rates, hub_verifs = [], [], []
+              for sdir in seeds:
+                  lats, honest, decoded = [], 0, 0
+                  for mfile in glob.glob(os.path.join(sdir, "metrics", "node*.csv")):
+                      with open(mfile) as f:
+                          for r in csv.DictReader(f):
+                              nid = int(r["node_id"])
+                              if nid in (0, 1):
+                                  hub_verifs.append(int(r["verifies"]))
+                              if r["is_byz"] == "true" or nid == 0:
+                                  continue
+                              honest += 1
+                              d = int(r["decodes"])
+                              if d > 0:
+                                  decoded += 1
+                              if r["p_lat_ms_csv"]:
+                                  lats.extend(float(x) for x in r["p_lat_ms_csv"].split(";") if x)
+                  if honest > 0:
+                      dec_rates.append(100.0 * decoded / honest)
+                  if lats:
+                      p99s.append(float(np.percentile(lats, 99)))
+              print(f"{scen:24s} | decode%={np.mean(dec_rates):.2f} (min {np.min(dec_rates):.2f}) | p99_ms={np.mean(p99s):.1f} | hub_verifies_mean={np.mean(hub_verifs):.1f}")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shadow_smoke_w3
+          path: results/shadow/
