@@ -98,7 +98,7 @@ VerifySuccess(r) ==
        /\ inflightAgg' = inflightAgg - 1
        /\ rootCnt' = rootCnt + 1
        /\ verifiedRoots' = verifiedRoots \cup {r}
-       /\ inflightRoots' = inflightRoots \setminus {r}
+       /\ inflightRoots' = inflightRoots \ {r}
        /\ inflightOwner' = [inflightOwner EXCEPT ![r] = "NONE"]
        /\ UNCHANGED <<rejectedRoots, peerTok, untrBudget, disconnected, pending, peerChunkH, honestSubmitted>>
 
@@ -107,7 +107,7 @@ VerifyFail(r) ==
     /\ LET p == inflightOwner[r] IN
        /\ p \in ByzPeers
        /\ inflightAgg' = inflightAgg - 1
-       /\ inflightRoots' = inflightRoots \setminus {r}
+       /\ inflightRoots' = inflightRoots \ {r}
        /\ inflightOwner' = [inflightOwner EXCEPT ![r] = "NONE"]
        /\ disconnected' = disconnected \cup {p}
        /\ UNCHANGED <<rootCnt, verifiedRoots, rejectedRoots, peerTok, untrBudget, pending, peerChunkH, honestSubmitted>>
