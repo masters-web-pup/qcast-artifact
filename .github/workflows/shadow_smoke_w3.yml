@@ -29,6 +29,7 @@ jobs:
       - name: Build qcastd
         run: |
           mkdir -p bin
+          go mod tidy
           go build -o bin/qcastd ./cmd/qcastd
 
       - name: Run 3-seed Workstream 3 smoke scenarios
