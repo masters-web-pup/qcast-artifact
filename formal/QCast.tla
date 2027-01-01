@@ -35,11 +35,7 @@ VARIABLES
     inflightOwner,
     honestSubmitted
 
-vars == <<
-    rootCnt, inflightAgg, inflightRoots, verifiedRoots, rejectedRoots,
-    peerTok, untrBudget, disconnected, pending, peerChunkH,
-    inflightOwner, honestSubmitted
->>
+vars == <<rootCnt, inflightAgg, inflightRoots, verifiedRoots, rejectedRoots, peerTok, untrBudget, disconnected, pending, peerChunkH, inflightOwner, honestSubmitted>>
 
 TypeOK ==
     /\ rootCnt \in 0..Rmax
@@ -93,10 +89,7 @@ EnqueueInflight(p, r) ==
     /\ (p \in HonestPeers => r = HonestRoot)
     /\ pending' = Append(pending, <<p, r>>)
     /\ honestSubmitted' = IF p \in HonestPeers THEN TRUE ELSE honestSubmitted
-    /\ UNCHANGED <<
-        rootCnt, inflightAgg, inflightRoots, verifiedRoots, rejectedRoots,
-        peerTok, untrBudget, disconnected, peerChunkH, inflightOwner
-    >>
+    /\ UNCHANGED <<rootCnt, inflightAgg, inflightRoots, verifiedRoots, rejectedRoots, peerTok, untrBudget, disconnected, peerChunkH, inflightOwner>>
 
 VerifySuccess(r) ==
     /\ r \in inflightRoots
@@ -107,10 +100,7 @@ VerifySuccess(r) ==
        /\ verifiedRoots' = verifiedRoots \cup {r}
        /\ inflightRoots' = inflightRoots \setminus {r}
        /\ inflightOwner' = [inflightOwner EXCEPT ![r] = "NONE"]
-       /\ UNCHANGED <<
-            rejectedRoots, peerTok, untrBudget, disconnected,
-            pending, peerChunkH, honestSubmitted
-          >>
+       /\ UNCHANGED <<rejectedRoots, peerTok, untrBudget, disconnected, pending, peerChunkH, honestSubmitted>>
 
 VerifyFail(r) ==
     /\ r \in inflightRoots
@@ -120,10 +110,7 @@ VerifyFail(r) ==
        /\ inflightRoots' = inflightRoots \setminus {r}
        /\ inflightOwner' = [inflightOwner EXCEPT ![r] = "NONE"]
        /\ disconnected' = disconnected \cup {p}
-       /\ UNCHANGED <<
-            rootCnt, verifiedRoots, rejectedRoots, peerTok,
-            untrBudget, pending, peerChunkH, honestSubmitted
-          >>
+       /\ UNCHANGED <<rootCnt, verifiedRoots, rejectedRoots, peerTok, untrBudget, pending, peerChunkH, honestSubmitted>>
 
 PromotePending ==
     /\ Len(pending) > 0
@@ -147,10 +134,7 @@ PromotePending ==
              /\ untrBudget' = IF p \in ByzPeers THEN untrBudget - 1 ELSE untrBudget
              /\ UNCHANGED <<rootCnt, verifiedRoots, rejectedRoots, disconnected, peerChunkH, honestSubmitted>>
           ELSE
-             UNCHANGED <<
-                rootCnt, inflightAgg, inflightRoots, verifiedRoots, rejectedRoots,
-                peerTok, untrBudget, disconnected, peerChunkH, inflightOwner, honestSubmitted
-             >>
+             UNCHANGED <<rootCnt, inflightAgg, inflightRoots, verifiedRoots, rejectedRoots, peerTok, untrBudget, disconnected, peerChunkH, inflightOwner, honestSubmitted>>
 
 RecvPullChunk(p) ==
     /\ p \notin disconnected
@@ -163,16 +147,10 @@ RecvPushChunk(p, h) ==
     /\ IF peerChunkH[p] > 0 /\ h > peerChunkH[p]
        THEN
           /\ disconnected' = disconnected \cup {p}
-          /\ UNCHANGED <<
-                rootCnt, inflightAgg, inflightRoots, verifiedRoots, rejectedRoots,
-                peerTok, untrBudget, pending, peerChunkH, inflightOwner, honestSubmitted
-             >>
+          /\ UNCHANGED <<rootCnt, inflightAgg, inflightRoots, verifiedRoots, rejectedRoots, peerTok, untrBudget, pending, peerChunkH, inflightOwner, honestSubmitted>>
        ELSE
           /\ peerChunkH' = [peerChunkH EXCEPT ![p] = h]
-          /\ UNCHANGED <<
-                rootCnt, inflightAgg, inflightRoots, verifiedRoots, rejectedRoots,
-                peerTok, untrBudget, disconnected, pending, inflightOwner, honestSubmitted
-             >>
+          /\ UNCHANGED <<rootCnt, inflightAgg, inflightRoots, verifiedRoots, rejectedRoots, peerTok, untrBudget, disconnected, pending, inflightOwner, honestSubmitted>>
 
 Next ==
     \/ \E p \in Peers, r \in Roots : SubmitAtomic(p, r)
