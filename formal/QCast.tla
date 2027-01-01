@@ -1,95 +1,205 @@
 ------------------------------ MODULE QCast ------------------------------
-EXTENDS Naturals, FiniteSets
+EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS HonestPeers, ByzPeers, Roots, RMax, MaxH, Fanout
+CONSTANTS
+    HonestPeers,
+    ByzPeers,
+    Roots,
+    HonestRoot,
+    Rmax,
+    UntrBudgetMax,
+    PeerTokMax,
+    PendingCap
 
-VARIABLES
-    rootCnt,
-    inflightCnt,
-    verified,
-    rejected,
-    maxFwdH,
-    sentChildren,
-    peerChunkH,
-    disconnected,
-    byzDealerSplit
+ASSUME
+    /\ HonestPeers \cap ByzPeers = {}
+    /\ HonestRoot \in Roots
+    /\ Rmax \in Nat \ {0}
+    /\ UntrBudgetMax \in Nat \ {0}
+    /\ PeerTokMax \in Nat \ {0}
+    /\ PendingCap \in Nat \ {0}
 
 Peers == HonestPeers \cup ByzPeers
 
+VARIABLES
+    rootCnt,
+    inflightAgg,
+    inflightRoots,
+    verifiedRoots,
+    rejectedRoots,
+    peerTok,
+    untrBudget,
+    disconnected,
+    pending,
+    peerChunkH,
+    inflightOwner,
+    honestSubmitted
+
+vars == <<
+    rootCnt, inflightAgg, inflightRoots, verifiedRoots, rejectedRoots,
+    peerTok, untrBudget, disconnected, pending, peerChunkH,
+    inflightOwner, honestSubmitted
+>>
+
+TypeOK ==
+    /\ rootCnt \in 0..Rmax
+    /\ inflightAgg \in 0..Rmax
+    /\ inflightRoots \subseteq Roots
+    /\ verifiedRoots \subseteq Roots
+    /\ rejectedRoots \subseteq Roots
+    /\ peerTok \in [Peers -> 0..PeerTokMax]
+    /\ untrBudget \in 0..UntrBudgetMax
+    /\ disconnected \subseteq Peers
+    /\ Len(pending) <= PendingCap
+    /\ peerChunkH \in [Peers -> {0, 2, 5}]
+    /\ inflightOwner \in [Roots -> Peers \cup {"NONE"}]
+    /\ honestSubmitted \in BOOLEAN
+
 Init ==
     /\ rootCnt = 0
-    /\ inflightCnt = 0
-    /\ verified = {}
-    /\ rejected = {}
-    /\ maxFwdH = 0
-    /\ sentChildren = {}
-    /\ peerChunkH = [v \in Peers |-> 0]
+    /\ inflightAgg = 0
+    /\ inflightRoots = {}
+    /\ verifiedRoots = {}
+    /\ rejectedRoots = {}
+    /\ peerTok = [p \in Peers |-> PeerTokMax]
+    /\ untrBudget = UntrBudgetMax
     /\ disconnected = {}
-    /\ byzDealerSplit = FALSE
+    /\ pending = <<>>
+    /\ peerChunkH = [p \in Peers |-> 0]
+    /\ inflightOwner = [r \in Roots |-> "NONE"]
+    /\ honestSubmitted = FALSE
 
-ReserveVerify(r) ==
-    /\ r \notin verified
-    /\ r \notin rejected
-    /\ rootCnt + inflightCnt < RMax
-    /\ inflightCnt' = inflightCnt + 1
-    /\ UNCHANGED <<rootCnt, verified, rejected, maxFwdH, sentChildren, peerChunkH, disconnected, byzDealerSplit>>
+SubmitAtomic(p, r) ==
+    /\ p \notin disconnected
+    /\ r \notin verifiedRoots
+    /\ r \notin rejectedRoots
+    /\ r \notin inflightRoots
+    /\ rootCnt + inflightAgg < Rmax
+    /\ (p \in ByzPeers => untrBudget > 0)
+    /\ peerTok[p] > 0
+    /\ (p \in HonestPeers => r = HonestRoot)
+    /\ inflightAgg' = inflightAgg + 1
+    /\ inflightRoots' = inflightRoots \cup {r}
+    /\ inflightOwner' = [inflightOwner EXCEPT ![r] = p]
+    /\ peerTok' = [peerTok EXCEPT ![p] = @ - 1]
+    /\ untrBudget' = IF p \in ByzPeers THEN untrBudget - 1 ELSE untrBudget
+    /\ honestSubmitted' = IF p \in HonestPeers THEN TRUE ELSE honestSubmitted
+    /\ UNCHANGED <<rootCnt, verifiedRoots, rejectedRoots, disconnected, pending, peerChunkH>>
 
-FinishVerifyValid(r) ==
-    /\ inflightCnt > 0
-    /\ r \notin verified
-    /\ inflightCnt' = inflightCnt - 1
-    /\ rootCnt' = rootCnt + 1
-    /\ verified' = verified \cup {r}
-    /\ UNCHANGED <<rejected, maxFwdH, sentChildren, peerChunkH, disconnected, byzDealerSplit>>
+EnqueueInflight(p, r) ==
+    /\ p \notin disconnected
+    /\ r \in inflightRoots
+    /\ Len(pending) < PendingCap
+    /\ (p \in HonestPeers => r = HonestRoot)
+    /\ pending' = Append(pending, <<p, r>>)
+    /\ honestSubmitted' = IF p \in HonestPeers THEN TRUE ELSE honestSubmitted
+    /\ UNCHANGED <<
+        rootCnt, inflightAgg, inflightRoots, verifiedRoots, rejectedRoots,
+        peerTok, untrBudget, disconnected, peerChunkH, inflightOwner
+    >>
 
-FinishVerifyInvalid ==
-    /\ inflightCnt > 0
-    /\ inflightCnt' = inflightCnt - 1
-    /\ UNCHANGED <<rootCnt, verified, rejected, maxFwdH, sentChildren, peerChunkH, disconnected, byzDealerSplit>>
+VerifySuccess(r) ==
+    /\ r \in inflightRoots
+    /\ LET p == inflightOwner[r] IN
+       /\ p \in HonestPeers
+       /\ inflightAgg' = inflightAgg - 1
+       /\ rootCnt' = rootCnt + 1
+       /\ verifiedRoots' = verifiedRoots \cup {r}
+       /\ inflightRoots' = inflightRoots \setminus {r}
+       /\ inflightOwner' = [inflightOwner EXCEPT ![r] = "NONE"]
+       /\ UNCHANGED <<
+            rejectedRoots, peerTok, untrBudget, disconnected,
+            pending, peerChunkH, honestSubmitted
+          >>
 
-ReceiveChunk(v, h) ==
-    /\ v \in Peers
-    /\ v \notin disconnected
-    /\ h \in 1..MaxH
-    /\ (v \in HonestPeers => (peerChunkH[v] = 0 \/ h <= peerChunkH[v]))
-    /\ IF peerChunkH[v] > 0 /\ h > peerChunkH[v]
-       THEN /\ disconnected' = disconnected \cup {v}
-            /\ UNCHANGED <<maxFwdH, sentChildren, peerChunkH>>
-       ELSE /\ peerChunkH' = [peerChunkH EXCEPT ![v] = h]
-            /\ IF h >= 2 /\ h > maxFwdH
-               THEN \E targets \in SUBSET (Peers \ (sentChildren \cup {v})) :
-                    /\ Cardinality(targets) <= Fanout
-                    /\ (h >= 4 => (Cardinality(targets) > 0 \/ Peers \ (sentChildren \cup {v}) = {}))
-                    /\ maxFwdH' = h
-                    /\ sentChildren' = sentChildren \cup targets
-                    /\ UNCHANGED disconnected
-               ELSE UNCHANGED <<maxFwdH, sentChildren, disconnected>>
-    /\ UNCHANGED <<rootCnt, inflightCnt, verified, rejected, byzDealerSplit>>
+VerifyFail(r) ==
+    /\ r \in inflightRoots
+    /\ LET p == inflightOwner[r] IN
+       /\ p \in ByzPeers
+       /\ inflightAgg' = inflightAgg - 1
+       /\ inflightRoots' = inflightRoots \setminus {r}
+       /\ inflightOwner' = [inflightOwner EXCEPT ![r] = "NONE"]
+       /\ disconnected' = disconnected \cup {p}
+       /\ UNCHANGED <<
+            rootCnt, verifiedRoots, rejectedRoots, peerTok,
+            untrBudget, pending, peerChunkH, honestSubmitted
+          >>
 
-DecodeWithReencode(r, mdsConsistent) ==
-    /\ r \in verified
-    /\ IF ~mdsConsistent
-       THEN /\ rejected' = rejected \cup {r}
-            /\ byzDealerSplit' = FALSE
-       ELSE UNCHANGED <<rejected, byzDealerSplit>>
-    /\ UNCHANGED <<rootCnt, inflightCnt, verified, maxFwdH, sentChildren, peerChunkH, disconnected>>
+PromotePending ==
+    /\ Len(pending) > 0
+    /\ LET head == Head(pending)
+           p == head[1]
+           r == head[2]
+       IN
+       /\ pending' = Tail(pending)
+       /\ IF /\ p \notin disconnected
+             /\ r \notin verifiedRoots
+             /\ r \notin rejectedRoots
+             /\ r \notin inflightRoots
+             /\ rootCnt + inflightAgg < Rmax
+             /\ (p \in ByzPeers => untrBudget > 0)
+             /\ peerTok[p] > 0
+          THEN
+             /\ inflightAgg' = inflightAgg + 1
+             /\ inflightRoots' = inflightRoots \cup {r}
+             /\ inflightOwner' = [inflightOwner EXCEPT ![r] = p]
+             /\ peerTok' = [peerTok EXCEPT ![p] = @ - 1]
+             /\ untrBudget' = IF p \in ByzPeers THEN untrBudget - 1 ELSE untrBudget
+             /\ UNCHANGED <<rootCnt, verifiedRoots, rejectedRoots, disconnected, peerChunkH, honestSubmitted>>
+          ELSE
+             UNCHANGED <<
+                rootCnt, inflightAgg, inflightRoots, verifiedRoots, rejectedRoots,
+                peerTok, untrBudget, disconnected, peerChunkH, inflightOwner, honestSubmitted
+             >>
+
+RecvPullChunk(p) ==
+    /\ p \notin disconnected
+    /\ UNCHANGED vars
+
+RecvPushChunk(p, h) ==
+    /\ p \notin disconnected
+    /\ h \in {2, 5}
+    /\ (p \in HonestPeers => (peerChunkH[p] = 0 \/ h <= peerChunkH[p]))
+    /\ IF peerChunkH[p] > 0 /\ h > peerChunkH[p]
+       THEN
+          /\ disconnected' = disconnected \cup {p}
+          /\ UNCHANGED <<
+                rootCnt, inflightAgg, inflightRoots, verifiedRoots, rejectedRoots,
+                peerTok, untrBudget, pending, peerChunkH, inflightOwner, honestSubmitted
+             >>
+       ELSE
+          /\ peerChunkH' = [peerChunkH EXCEPT ![p] = h]
+          /\ UNCHANGED <<
+                rootCnt, inflightAgg, inflightRoots, verifiedRoots, rejectedRoots,
+                peerTok, untrBudget, disconnected, pending, inflightOwner, honestSubmitted
+             >>
 
 Next ==
-    \/ \E r \in Roots : ReserveVerify(r)
-    \/ \E r \in Roots : FinishVerifyValid(r)
-    \/ FinishVerifyInvalid
-    \/ \E v \in Peers, h \in 1..MaxH : ReceiveChunk(v, h)
-    \/ \E r \in Roots, ok \in BOOLEAN : DecodeWithReencode(r, ok)
+    \/ \E p \in Peers, r \in Roots : SubmitAtomic(p, r)
+    \/ \E p \in Peers, r \in Roots : EnqueueInflight(p, r)
+    \/ \E r \in Roots : VerifySuccess(r)
+    \/ \E r \in Roots : VerifyFail(r)
+    \/ PromotePending
+    \/ \E p \in Peers : RecvPullChunk(p)
+    \/ \E p \in Peers, h \in {2, 5} : RecvPushChunk(p, h)
 
-Spec == Init /\ [][Next]_<<rootCnt, inflightCnt, verified, rejected, maxFwdH, sentChildren, peerChunkH, disconnected, byzDealerSplit>>
+Fairness ==
+    /\ \A r \in Roots : WF_vars(VerifySuccess(r))
+    /\ \A r \in Roots : WF_vars(VerifyFail(r))
+    /\ WF_vars(PromotePending)
 
-RootCntNeverExceedsRmax == rootCnt + inflightCnt <= RMax
+Spec == Init /\ [][Next]_vars /\ Fairness
 
-NoHonestDisconnect == (disconnected \cap HonestPeers) = {}
+RootCntNeverExceedsRmax ==
+    rootCnt + inflightAgg <= Rmax
 
-NoDealerSplit == ~byzDealerSplit
+NoHonestDisconnect ==
+    disconnected \cap HonestPeers = {}
 
-TwoPeerRaceLeavesSlotForH5 ==
-    maxFwdH = 3 => Cardinality(sentChildren) <= 2 * Fanout
+InflightMatchesSet ==
+    inflightAgg = Cardinality(inflightRoots)
 
-===========================================================================
+HonestEventuallyAdmitted ==
+    honestSubmitted ~> (HonestRoot \in verifiedRoots \/ rootCnt = Rmax)
+
+==========================================================================
