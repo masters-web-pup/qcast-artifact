@@ -20,13 +20,13 @@ import (
 )
 
 const (
-	FrameChunk          byte = 1
-	FramePull           byte = 2
-	FrameHave           byte = 3
-	FrameBeacon         byte = 4
-	FrameGossipFull     byte = 5
-	FrameIHaveFull      byte = 6
-	FrameIWantFull      byte = 7
+	FrameChunk          byte  = 1
+	FramePull           byte  = 2
+	FrameHave           byte  = 3
+	FrameBeacon         byte  = 4
+	FrameGossipFull     byte  = 5
+	FrameIHaveFull      byte  = 6
+	FrameIWantFull      byte  = 7
 	MaxH                uint8 = 6
 	HeaderWireBytes           = 3100
 	MetaWireBytes             = 192
@@ -173,7 +173,7 @@ type Node struct {
 	inflightAggCnt map[uint64]map[uint32]int
 	inflightRoots  map[[32]byte][]pendingItem
 	orphans        map[int][]orphanEntry
-	untrPrefixUsed map[string]int
+	untrPrefixUsed map[uint64]map[string]int
 	activeRoots    map[[32]byte]bool
 	beaconsSeen    map[uint64]map[uint32]time.Time
 	starkTokens    int
@@ -201,7 +201,7 @@ func NewNode(ctx context.Context, cfg Config) *Node {
 		inflightAggCnt: make(map[uint64]map[uint32]int),
 		inflightRoots:  make(map[[32]byte][]pendingItem),
 		orphans:        make(map[int][]orphanEntry),
-		untrPrefixUsed: make(map[string]int),
+		untrPrefixUsed: make(map[uint64]map[string]int),
 		activeRoots:    make(map[[32]byte]bool),
 		beaconsSeen:    make(map[uint64]map[uint32]time.Time),
 		starkTokens:    GlobalSTARKCap,
@@ -531,10 +531,6 @@ func (n *Node) OriginBroadcast(slot uint64, committeeID, aggID uint32, payload [
 	for _, w := range peers {
 		go n.sendBeacon(w, slot, committeeID)
 	}
-	stripe := 8
-	if len(peers) < stripe {
-		stripe = len(peers)
-	}
 	for j := 0; j < qcrypto.TotalShards; j++ {
 		f := &ChunkFrame{
 			Root:     tree.Root,
@@ -550,7 +546,6 @@ func (n *Node) OriginBroadcast(slot uint64, committeeID, aggID uint32, payload [
 			go n.sendChunk(target, f, false)
 		}
 	}
-	_ = stripe
 	return tree.Root, nil
 }
 
@@ -623,28 +618,31 @@ func (n *Node) OnChunk(pc *PeerConn, f *ChunkFrame) {
 			n.Metrics.Dropped.Add(1)
 			return
 		}
-		if !n.reserveRootSlotLocked(f.Hdr.Slot, f.Hdr.AggID) {
+		if !n.canReserveRootSlotLocked(f.Hdr.Slot, f.Hdr.AggID) {
 			n.mu.Unlock()
 			n.Metrics.Dropped.Add(1)
 			return
 		}
-		if pc.peerTok <= 0 {
-			n.releaseRootSlotLocked(f.Hdr.Slot, f.Hdr.AggID, false)
-			n.mu.Unlock()
-			n.Metrics.Dropped.Add(1)
-			return
-		}
-		pc.peerTok--
-		preDebited := false
 		if !pc.IsMesh && !pc.IsStaked {
-			if n.untrPrefixUsed[pc.Prefix] >= UntrPerPrefix {
-				pc.peerTok++
-				n.releaseRootSlotLocked(f.Hdr.Slot, f.Hdr.AggID, false)
+			if n.untrPrefixUsed[f.Hdr.Slot] != nil && n.untrPrefixUsed[f.Hdr.Slot][pc.Prefix] >= UntrPerPrefix {
 				n.mu.Unlock()
 				n.Metrics.Dropped.Add(1)
 				return
 			}
-			n.untrPrefixUsed[pc.Prefix]++
+		}
+		if pc.peerTok <= 0 {
+			n.mu.Unlock()
+			n.Metrics.Dropped.Add(1)
+			return
+		}
+		n.reserveRootSlotLocked(f.Hdr.Slot, f.Hdr.AggID)
+		pc.peerTok--
+		preDebited := false
+		if !pc.IsMesh && !pc.IsStaked {
+			if n.untrPrefixUsed[f.Hdr.Slot] == nil {
+				n.untrPrefixUsed[f.Hdr.Slot] = make(map[string]int)
+			}
+			n.untrPrefixUsed[f.Hdr.Slot][pc.Prefix]++
 			preDebited = true
 		}
 		n.inflightRoots[f.Root] = nil
@@ -686,8 +684,8 @@ func (n *Node) verifyHeaderUnlocked(pc *PeerConn, f *ChunkFrame, preDebited bool
 	}
 
 	n.mu.Lock()
-	if preDebited && n.untrPrefixUsed[pc.Prefix] > 0 {
-		n.untrPrefixUsed[pc.Prefix]--
+	if preDebited && n.untrPrefixUsed[f.Hdr.Slot] != nil && n.untrPrefixUsed[f.Hdr.Slot][pc.Prefix] > 0 {
+		n.untrPrefixUsed[f.Hdr.Slot][pc.Prefix]--
 	}
 	if n.Cfg.EnableGate {
 		n.releaseRootSlotLocked(f.Hdr.Slot, f.Hdr.AggID, true)
@@ -733,15 +731,17 @@ func (n *Node) processVerifiedChunk(pc *PeerConn, rs *rootState, f *ChunkFrame) 
 	}
 
 	n.mu.Lock()
-	if rs.peerChunkH[f.ChunkIdx] == nil {
-		rs.peerChunkH[f.ChunkIdx] = make(map[int]uint8)
+	if f.H > 0 {
+		if rs.peerChunkH[f.ChunkIdx] == nil {
+			rs.peerChunkH[f.ChunkIdx] = make(map[int]uint8)
+		}
+		if prevH, seen := rs.peerChunkH[f.ChunkIdx][pc.ID]; seen && f.H > prevH {
+			n.mu.Unlock()
+			_ = pc.Conn.CloseWithError(3, "ascending H from same peer")
+			return
+		}
+		rs.peerChunkH[f.ChunkIdx][pc.ID] = f.H
 	}
-	if prevH, seen := rs.peerChunkH[f.ChunkIdx][pc.ID]; seen && f.H > prevH {
-		n.mu.Unlock()
-		_ = pc.Conn.CloseWithError(3, "ascending H from same peer")
-		return
-	}
-	rs.peerChunkH[f.ChunkIdx][pc.ID] = f.H
 
 	isNew := rs.shards[f.ChunkIdx] == nil
 	if isNew {
@@ -922,7 +922,7 @@ func (n *Node) repairLoop(root [32]byte, rs *rootState) {
 		}
 		delayMs := n.Cfg.FixedRepairMs
 		if n.Cfg.EnableAdaptiveRep {
-			delayMs = 250 + 120*(act-1) + 100*attempt
+			delayMs = 140 + 120*(act-1) + 100*attempt
 			if delayMs > 1200 {
 				delayMs = 1200
 			}
@@ -946,18 +946,22 @@ func (n *Node) repairLoop(root [32]byte, rs *rootState) {
 			return
 		}
 		rs.repairTicks++
-		if rs.repairTicks > 6 {
+		if rs.repairTicks > 8 {
 			rs.evicted = true
 			delete(n.activeRoots, root)
 			n.mu.Unlock()
 			return
 		}
 		mask := rs.haveMask
-		allMesh := n.orderedPeersLocked(-1, 0)
+		allPeers := n.orderedPeersLocked(-1, 0)
+		fanPull := 2
+		if rs.repairTicks >= 2 {
+			fanPull = 3
+		}
 		var picks []*PeerConn
-		if len(allMesh) > 0 {
-			for k := 0; k < 2 && k < len(allMesh); k++ {
-				picks = append(picks, allMesh[(attempt*2+k)%len(allMesh)])
+		if len(allPeers) > 0 {
+			for k := 0; k < fanPull && k < len(allPeers); k++ {
+				picks = append(picks, allPeers[(attempt*fanPull+k)%len(allPeers)])
 			}
 		}
 		n.mu.Unlock()
@@ -1118,7 +1122,8 @@ func (n *Node) selectChildrenLocked(excludeID int, sent map[int]bool, root [32]b
 	if len(cands) <= count {
 		return cands
 	}
-	offset := (n.Cfg.NodeID*7 + int(idx)*3) % len(cands)
+	mix := uint32(n.Cfg.NodeID)*2654435761 ^ uint32(idx)*2246822519
+	offset := int(mix % uint32(len(cands)))
 	out := make([]*PeerConn, 0, count)
 	for i := 0; i < count; i++ {
 		out = append(out, cands[(offset+i)%len(cands)])
@@ -1165,6 +1170,18 @@ func (n *Node) sortPeersPerigee(list []*PeerConn) {
 		}
 		return list[i].ID < list[j].ID
 	})
+}
+
+func (n *Node) canReserveRootSlotLocked(slot uint64, aggID uint32) bool {
+	rc := 0
+	if n.rootCnt[slot] != nil {
+		rc = n.rootCnt[slot][aggID]
+	}
+	ic := 0
+	if n.inflightAggCnt[slot] != nil {
+		ic = n.inflightAggCnt[slot][aggID]
+	}
+	return rc+ic < RMaxPerAggSlot
 }
 
 func (n *Node) reserveRootSlotLocked(slot uint64, aggID uint32) bool {
