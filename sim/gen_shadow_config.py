@@ -25,7 +25,7 @@ INTER_RTT = {
     ("OC", "AS"): 110,
 }
 
-def write_gml(path):
+def write_gml(path, packet_loss=0.0):
     lines = ["graph [", "  directed 0"]
     for i, (_, _, _) in enumerate(REGIONS):
         lines.append("  node [")
@@ -42,13 +42,13 @@ def write_gml(path):
             lines.append(f"    source {i}")
             lines.append(f"    target {j}")
             lines.append(f'    latency "{lat_us} us"')
-            lines.append("    packet_loss 0.0")
+            lines.append(f"    packet_loss {packet_loss}")
             lines.append("  ]")
     lines.append("]")
     with open(path, "w") as f:
         f.write("\n".join(lines) + "\n")
 
-def build_topology(n_nodes, dc_frac, seed, homogeneous_d8):
+def build_topology(n_nodes, dc_frac, seed, homogeneous_d8, home_dc_deg=3, dc_deg=20):
     rng = random.Random(seed)
     n_dc = max(2, int(round(n_nodes * dc_frac)))
     dc_ids = list(range(n_dc))
@@ -68,7 +68,7 @@ def build_topology(n_nodes, dc_frac, seed, homogeneous_d8):
         return dc_ids, home_ids, adj
 
     for u in home_ids:
-        picks = rng.sample(dc_ids, min(2, len(dc_ids)))
+        picks = rng.sample(dc_ids, min(home_dc_deg, len(dc_ids)))
         for d in picks:
             adj[u].add(d)
             adj[d].add(u)
@@ -85,15 +85,15 @@ def build_topology(n_nodes, dc_frac, seed, homogeneous_d8):
         cands = [v for v in dc_ids if v != u and v not in adj[u]]
         rng.shuffle(cands)
         for v in cands:
-            if len(adj[u]) >= 16:
+            if len(adj[u]) >= dc_deg:
                 break
-            if len(adj[v]) < 16:
+            if len(adj[v]) < dc_deg:
                 adj[u].add(v)
                 adj[v].add(u)
     origin_extra = [v for v in range(1, n_nodes) if v not in adj[0]]
     rng.shuffle(origin_extra)
     for v in origin_extra:
-        if len(adj[0]) >= 16:
+        if len(adj[0]) >= max(16, dc_deg):
             break
         adj[0].add(v)
         adj[v].add(0)
@@ -108,6 +108,10 @@ def main():
     ap.add_argument("--mode", default="qcast")
     ap.add_argument("--home-down", type=int, default=50)
     ap.add_argument("--home-up", type=int, default=25)
+    ap.add_argument("--dc-frac", type=float, default=0.20)
+    ap.add_argument("--home-dc-deg", type=int, default=3)
+    ap.add_argument("--dc-deg", type=int, default=20)
+    ap.add_argument("--packet-loss", type=float, default=0.0)
     ap.add_argument("--proofs", type=int, default=1)
     ap.add_argument("--slots", type=int, default=1)
     ap.add_argument("--byz-frac", type=float, default=0.0)
@@ -128,10 +132,17 @@ def main():
     os.makedirs(metrics_dir, exist_ok=True)
 
     gml_path = os.path.abspath(os.path.join(args.out_dir, "xatu.gml"))
-    write_gml(gml_path)
+    write_gml(gml_path, packet_loss=args.packet_loss)
 
     rng = random.Random(args.seed)
-    dc_ids, home_ids, adj = build_topology(args.nodes, 0.20, args.seed, args.homogeneous_d8)
+    dc_ids, home_ids, adj = build_topology(
+        args.nodes,
+        args.dc_frac,
+        args.seed,
+        args.homogeneous_d8,
+        home_dc_deg=args.home_dc_deg,
+        dc_deg=args.dc_deg,
+    )
     dc_set = set(dc_ids)
     byz_count = int(round((args.nodes - 1) * args.byz_frac))
     byz_set = set(rng.sample(range(1, args.nodes), byz_count)) if byz_count > 0 else set()
