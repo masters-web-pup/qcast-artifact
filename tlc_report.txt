@@ -1,0 +1,42 @@
+mkdir -p results
+java -XX:+UseParallelGC -cp /home/runner/qcast-deps/tla2tools.jar tlc2.TLC -workers auto -config formal/QCast.cfg formal/QCast.tla
+TLC2 Version 2026.12.31.003343 (rev: 209da27)
+Running breadth-first search Model-Checking with fp 128 and seed 7764258220668254037 with 4 workers on 4 cores with 3552MB heap and 64MB offheap memory [pid: 4443] (Linux 7.0.0-1020-azure amd64, Eclipse Adoptium 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/runner/work/qcast-artifact/qcast-artifact/formal/QCast.tla
+Parsing file /tmp/tlc-12155609395226667063/Naturals.tla (jar:file:/home/runner/qcast-deps/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /tmp/tlc-12155609395226667063/Sequences.tla (jar:file:/home/runner/qcast-deps/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /tmp/tlc-12155609395226667063/FiniteSets.tla (jar:file:/home/runner/qcast-deps/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /tmp/tlc-12155609395226667063/_TLCTrace.tla (jar:file:/home/runner/qcast-deps/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /tmp/tlc-12155609395226667063/TLC.tla (jar:file:/home/runner/qcast-deps/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /tmp/tlc-12155609395226667063/TLCExt.tla (jar:file:/home/runner/qcast-deps/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Parsing file /tmp/tlc-12155609395226667063/Integers.tla (jar:file:/home/runner/qcast-deps/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module Integers
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module QCast
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module QCast
+Starting... (2027-01-01 18:26:42)
+Implied-temporal checking--satisfiability problem has 1 branches.
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2027-01-01 18:26:42.
+Checking temporal properties for the current state space with 87234 total distinct states at (2027-01-01 18:26:45)
+Finished checking temporal properties in 01s at 2027-01-01 18:26:47
+Progress(11) at 2027-01-01 18:26:47: 587,521 states generated (587,521 s/min), 87,234 distinct states found (87,234 ds/min), 21,869 states left on queue.
+Progress(13) at 2027-01-01 18:26:47: 850,017 states generated, 108,057 distinct states found, 0 states left on queue.
+Checking temporal properties for the complete state space with 108057 total distinct states at (2027-01-01 18:26:47)
+Finished checking temporal properties in 01s at 2027-01-01 18:26:49
+Model checking completed. No error has been found.
+  Estimates of the probability that TLC did not check all reachable states
+  because two distinct states had the same fingerprint:
+  calculated (optimistic):  val = 4.3E-9
+  based on the actual fingerprints:  val = 4.1E-10
+850017 states generated, 108057 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 13.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 14 and the 95th percentile is 4).
+Finished in 08s at (2027-01-01 18:26:49)

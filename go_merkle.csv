@@ -1,0 +1,8 @@
+metric,mean_us
+merkle_single_verify,39.89
+rs_reconstruct_4,12.73
+rs_reencode,3.72
+merkle_cached_4,164.53
+merkle_uncached_20,768.01
+total_dec_cached,180.99
+total_dec_uncached,784.46

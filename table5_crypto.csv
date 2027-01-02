@@ -1,0 +1,8 @@
+primitive,op,msg_bytes,op_us,sat_bw_mbps,cpu_at_25m_pct
+BLS12-381-blst,verify,200,971.78,6.59,100.00
+ECDSA-secp256k1,verify,250,261.29,30.62,81.65
+SLH-DSA-SHA2-128s,verify,8000,264.90,966.42,2.59
+ML-DSA-65,sign,2400,783.81,97.98,25.51
+ML-DSA-65,verify,5380,153.06,1124.81,2.22
+ML-DSA-44,sign,2400,513.01,149.71,16.70
+ML-DSA-44,verify,3850,96.77,1273.15,1.96
