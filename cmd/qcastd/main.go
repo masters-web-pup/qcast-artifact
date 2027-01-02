@@ -20,8 +20,11 @@ import (
 	qcrypto "qcast/internal/crypto"
 	"qcast/internal/netwrap"
 	"qcast/internal/relay"
+	"qcast/internal/tlsutil"
 	"github.com/quic-go/quic-go"
 )
+
+const qcastALPN = "qcast-v1"
 
 type PeerSpec struct {
 	ID       int    `json:"id"`
@@ -51,7 +54,7 @@ func selfSignedTLS() *tls.Config {
 	return &tls.Config{
 		Certificates:       []tls.Certificate{cert},
 		InsecureSkipVerify: true,
-		NextProtos:         []string{"qcast-v1"},
+		NextProtos:         []string{qcastALPN},
 		MinVersion:         tls.VersionTLS13,
 	}
 }
@@ -129,13 +132,19 @@ func main() {
 	}
 	tr := &quic.Transport{Conn: netwrap.Wrap(rawPC)}
 
-	tlsCfg := selfSignedTLS()
+	serverTLS, clientTLS, err := tlsutil.FromEnvOrDefault(qcastALPN, func() (*tls.Config, error) {
+		return selfSignedTLS(), nil
+	})
+	if err != nil {
+		log.Fatalf("tls config: %v", err)
+	}
+
 	qCfg := &quic.Config{
 		MaxIdleTimeout:          30 * time.Second,
 		MaxIncomingUniStreams:   8192,
 		DisablePathMTUDiscovery: true,
 	}
-	ln, err := tr.Listen(tlsCfg, qCfg)
+	ln, err := tr.Listen(serverTLS, qCfg)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -204,11 +213,12 @@ func main() {
 	if *isSybil && *sybilTargets != "" {
 		time.Sleep(2000 * time.Millisecond)
 		targets := strings.Split(*sybilTargets, ",")
-		runSybilFlood(ctx, tr, tlsCfg, qCfg, targets, *sybilReconnects, *sybilBurst, *slots, *slotMs)
+		runSybilFlood(ctx, tr, clientTLS, qCfg, targets, *sybilReconnects, *sybilBurst, *slots, *slotMs)
 		<-ctx.Done()
 		os.Exit(0)
 	}
 
+	redialChurn := os.Getenv("QCAST_REDIAL_CHURN") == "1"
 	var wg sync.WaitGroup
 	for _, p := range specs {
 		if *nodeID >= p.ID {
@@ -221,8 +231,18 @@ func main() {
 			if err != nil {
 				return
 			}
+			dialTLS := clientTLS.Clone()
+			dialTLS.ServerName = spec.Addr
+
+			if redialChurn {
+				if warmConn, err := tr.Dial(ctx, raddr, dialTLS, qCfg); err == nil {
+					time.Sleep(150 * time.Millisecond)
+					_ = warmConn.CloseWithError(0, "churn_redial")
+				}
+			}
+
 			for attempt := 0; attempt < 3; attempt++ {
-				conn, err := tr.Dial(ctx, raddr, tlsCfg, qCfg)
+				conn, err := tr.Dial(ctx, raddr, dialTLS, qCfg)
 				if err == nil {
 					pc := node.RegisterPeer(spec.ID, spec.Addr, spec.IsMesh, spec.IsDC, spec.IsStaked, conn)
 					if sea != nil {
@@ -272,7 +292,7 @@ func main() {
 	os.Exit(0)
 }
 
-func runSybilFlood(ctx context.Context, tr *quic.Transport, tlsCfg *tls.Config, qCfg *quic.Config, targets []string, reconnects, burst, slots, slotMs int) {
+func runSybilFlood(ctx context.Context, tr *quic.Transport, clientTLS *tls.Config, qCfg *quic.Config, targets []string, reconnects, burst, slots, slotMs int) {
 	payload := make([]byte, qcrypto.ChunkSize)
 	for s := 0; s < slots; s++ {
 		for r := 0; r < reconnects; r++ {
@@ -286,7 +306,9 @@ func runSybilFlood(ctx context.Context, tr *quic.Transport, tlsCfg *tls.Config, 
 				if err != nil {
 					continue
 				}
-				conn, err := tr.Dial(ctx, raddr, tlsCfg, qCfg)
+				dialTLS := clientTLS.Clone()
+				dialTLS.ServerName = addr
+				conn, err := tr.Dial(ctx, raddr, dialTLS, qCfg)
 				if err != nil {
 					continue
 				}
@@ -300,7 +322,7 @@ func runSybilFlood(ctx context.Context, tr *quic.Transport, tlsCfg *tls.Config, 
 					f := &relay.ChunkFrame{
 						Root:     root,
 						ChunkIdx: 0,
-						H:        relay.MaxH,
+						H:        relay.MaxTTL,
 						HasHdr:   true,
 						Hdr: relay.Header{
 							Slot:        uint64(s + 1),
