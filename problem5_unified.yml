@@ -1,0 +1,199 @@
+name: Problem5_Unified_SIGCOMM27
+
+on:
+  workflow_dispatch:
+    inputs:
+      netem_trials:
+        description: 'Interleaved trials per cell for Table 4 (1000 for camera-ready, 100 for smoke)'
+        required: true
+        default: '1000'
+      shadow_seeds:
+        description: 'Paired seeds for Shadow jobs (20 for camera-ready, 3 for smoke)'
+        required: true
+        default: '20'
+
+jobs:
+  tlc2_verify:
+    name: "5A-TLC2 Formal Safety & Liveness"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Download pinned tla2tools.jar and run TLC2
+        run: |
+          mkdir -p results/tlc2 ~/qcast-deps
+          curl -fsSL -o ~/qcast-deps/tla2tools.jar \
+            https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
+          java -XX:+UseParallelGC -cp ~/qcast-deps/tla2tools.jar tlc2.TLC \
+            -workers auto -config formal/QCast.cfg formal/QCast.tla \
+            | tee results/tlc2/tlc2_problem5_report.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p5_tlc2_report
+          path: results/tlc2/
+
+  netem_openssl3510_qlog:
+    name: "5D-Table4 Unified OpenSSL 3.5.10 + ngtcp2 QLOG PTO"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build & netem dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            build-essential cmake pkg-config autoconf automake libtool \
+            iproute2 tcpdump python3 python3-numpy python3-scipy git curl
+
+      - name: Build OpenSSL 3.5.10 (with QLOG) and ngtcp2 against OpenSSL 3.5.10
+        run: |
+          bash scripts/build_openssl3510_ngtcp2.sh
+
+      - name: Run unified Table 4 netem sweep with full 5% PTO telemetry
+        run: |
+          mkdir -p results/table4_unified
+          lscpu > results/table4_unified/lscpu.txt
+          uname -a > results/table4_unified/uname.txt
+          /opt/openssl-3.5.10/bin/openssl version -a > results/table4_unified/openssl_version.txt
+          sudo -E python3 scripts/run_table4_unified_3510.py \
+            --ossl-prefix /opt/openssl-3.5.10 \
+            --ngtcp2-prefix /opt/ngtcp2-ossl3510 \
+            --trials "${{ github.event.inputs.netem_trials }}" \
+            --out-dir results/table4_unified
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p5_table4_openssl3510_qlog
+          path: results/table4_unified/
+
+  crypto_table5_unified:
+    name: "5D-Table5 Unified Crypto (${{ matrix.arch }})"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential git curl pkg-config util-linux
+
+      - name: Build OpenSSL 3.5.10 + blst and run pinned-core Table 5 benchmark
+        run: |
+          mkdir -p results/table5_${{ matrix.arch }}
+          lscpu > results/table5_${{ matrix.arch }}/lscpu.txt
+          uname -a > results/table5_${{ matrix.arch }}/uname.txt
+          bash scripts/run_table5_unified.sh \
+            --out-dir "results/table5_${{ matrix.arch }}" \
+            --arch "${{ matrix.arch }}" \
+            --iters 1000
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p5_table5_${{ matrix.arch }}
+          path: results/table5_${{ matrix.arch }}/
+
+  shadow_go1275_mldsa:
+    name: "5B-Shadow Go 1.27.5 ML-DSA-65 Churn & 1% Loss"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Go 1.27.5
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+
+      - name: Install Shadow + OpenSSL 3.5.10 certgen dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            cmake findutils libclang-dev libc-dbg libglib2.0-dev \
+            make netbase pkg-config python3 python3-numpy python3-networkx \
+            python3-scipy xz-utils util-linux build-essential curl git
+
+      - name: Setup Shadow and OpenSSL 3.5.10 (for RFC 9881 ML-DSA-65 X.509 certgen)
+        run: |
+          bash scripts/setup_deps.sh
+          bash scripts/build_openssl3510_ngtcp2.sh --openssl-only
+
+      - name: Upgrade quic-go for Go 1.27.5 and build qcastd
+        run: |
+          mkdir -p bin
+          go version
+          go get github.com/quic-go/quic-go@latest
+          go mod tidy
+          go test ./internal/tlsutil/... -v
+          go build -o bin/qcastd ./cmd/qcastd
+
+      - name: Run 100-node Shadow ML-DSA-65 churn + 1% loss comparison
+        run: |
+          bash scripts/run_shadow_mldsa_churn.sh "${{ github.event.inputs.shadow_seeds }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p5_shadow_go1275_mldsa
+          path: results/shadow_mldsa/
+
+  shadow_sybil_nogate_20seed:
+    name: "5D-Table6 Sybil No-Gate 20-Seed Parity"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+
+      - name: Install Shadow build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            cmake findutils libclang-dev libc-dbg libglib2.0-dev \
+            make netbase pkg-config python3 python3-numpy python3-networkx \
+            python3-scipy xz-utils util-linux
+
+      - name: Setup Shadow and build patched qcastd
+        run: |
+          bash scripts/setup_deps.sh
+          mkdir -p bin
+          go get github.com/quic-go/quic-go@latest
+          go mod tidy
+          go build -o bin/qcastd ./cmd/qcastd
+
+      - name: Run 20-seed ungated & gated Sybil parity suite
+        run: |
+          SEEDS="${{ github.event.inputs.shadow_seeds }}"
+          bash scripts/run_shadow_scenario.sh sybil_nogate_multi "$SEEDS" \
+            "--mode qcast --home-down 50 --home-up 25 --proofs 4 --slots 3 --sybils 20 --sybil-prefixes 5 --shared-cpu --adaptive-fanout"
+          bash scripts/run_shadow_scenario.sh sybil_gate_multi_p5 "$SEEDS" \
+            "--mode qcast --home-down 50 --home-up 25 --proofs 4 --slots 3 --sybils 20 --sybil-prefixes 5 --gate --shared-cpu --adaptive-fanout"
+          bash scripts/run_shadow_scenario.sh sybil_gate_same_p5 "$SEEDS" \
+            "--mode qcast --home-down 50 --home-up 25 --proofs 4 --slots 3 --sybils 20 --sybil-prefixes 1 --gate --shared-cpu --adaptive-fanout"
+          python3 scripts/analyze_shadow_tost.py \
+            --input results/shadow \
+            --out-dir results/shadow/tost_audit \
+            --untr-budget 4
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p5_shadow_sybil_20seed
+          path: results/shadow/
